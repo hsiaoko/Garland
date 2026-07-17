@@ -1,0 +1,13 @@
+numpy
+pandas
+pyarrow
+pyyaml
+networkx
+scikit-learn
+sentence-transformers
+faiss-cpu
+tqdm
+openai
+pytest
+black
+ruff

@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "graphrag-learn"
+version = "0.1.0"
+description = "A learning-oriented GraphRAG project on FinReflectKG."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [
+    { name = "Learner" }
+]
+dependencies = [
+    "numpy",
+    "pandas",
+    "pyarrow",
+    "pyyaml",
+    "networkx",
+    "scikit-learn",
+    "sentence-transformers",
+    "faiss-cpu",
+    "tqdm",
+    "openai",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "black", "ruff"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -37,10 +37,13 @@ class PromptBuilder:
             # 附加元数据（来源文件、年份等）
             if include_metadata:
                 meta_parts = []
+                triplet_source = triplet.get("source")
                 source_file = metadata.get("source_file")
                 page_id = metadata.get("page_id")
                 year = metadata.get("year")
                 ticker = metadata.get("ticker")
+                if triplet_source:
+                    meta_parts.append(f"src={triplet_source}")
                 if source_file:
                     meta_parts.append(f"source={source_file}")
                 if page_id:

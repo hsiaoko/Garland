@@ -40,6 +40,27 @@ class GraphBackend(ABC):
         ...
 
     @abstractmethod
+    def has_node(self, name: str) -> bool:
+        """判断图中是否存在指定名称的节点。"""
+        ...
+
+    @abstractmethod
+    def find_node(self, name: str) -> Optional[str]:
+        """根据名称查找节点。
+
+        先精确匹配，再尝试大小写/空格归一化后的模糊匹配。
+        返回图中实际存在的节点名，找不到返回 None。
+        """
+        ...
+
+    @abstractmethod
+    def get_edge_metadata(
+        self, entity: str, target: str
+    ) -> Optional[Dict[str, Any]]:
+        """获取指定边 (entity -> target) 的元数据。"""
+        ...
+
+    @abstractmethod
     def multi_hop_neighbors(
         self,
         nodes: List[str],

@@ -1,4 +1,5 @@
 """查询流程：给定问题，检索上下文并生成答案。"""
+import time
 from typing import Dict, List
 
 from graphrag.generation.llm_client import LLMClient
@@ -22,9 +23,18 @@ def run_query_pipeline(
             "answer": ...,         # LLM 回复
         }
     """
+    t0 = time.time()
     context = retriever.retrieve(query)
+    print(f"  [Query] retrieval: {time.time() - t0:.2f}s, got {len(context)} triplets")
+
+    t0 = time.time()
     prompt = prompt_builder.build(query, context, include_metadata=True)
-    answer = llm_client.chat(prompt_builder.build_messages(query, context))
+    messages = prompt_builder.build_messages(query, context)
+    print(f"  [Query] prompt build: {time.time() - t0:.2f}s")
+
+    t0 = time.time()
+    answer = llm_client.chat(messages)
+    print(f"  [Query] LLM call: {time.time() - t0:.2f}s")
 
     return {
         "query": query,
@@ -42,7 +52,8 @@ def run_batch_query_pipeline(
 ) -> List[Dict]:
     """批量问题查询。"""
     results = []
-    for query in queries:
+    for idx, query in enumerate(queries, start=1):
+        print(f"[Query {idx}/{len(queries)}] {query[:80]}...")
         result = run_query_pipeline(query, retriever, prompt_builder, llm_client)
         results.append(result)
     return results

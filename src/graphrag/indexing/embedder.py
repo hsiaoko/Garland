@@ -75,4 +75,4 @@ class Embedder:
     def dim(self) -> int:
         """向量维度。"""
         self._lazy_load()
-        return self.model.get_sentence_embedding_dimension()
+        return self.model.get_embedding_dimension()

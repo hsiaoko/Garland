@@ -42,6 +42,22 @@ class RAGRetriever:
             query, top_k=self.vector_top_k
         )
 
+        # FAISS metadata 不再存 chunk_text，从图边属性补全
+        for triplet in raw_vector_results:
+            metadata = self.graph_searcher.store.get_edge_metadata(
+                triplet.get("entity", ""), triplet.get("target", "")
+            )
+            if metadata:
+                triplet["chunk_text"] = metadata.get("chunk_text", "")
+                # 把 source_file / page_id / year / ticker 等也补齐
+                for key in ("source_file", "page_id", "chunk_id", "year", "ticker"):
+                    if key not in triplet and key in metadata:
+                        triplet[key] = metadata[key]
+
+        # 标记来源：语义召回
+        for triplet in raw_vector_results:
+            triplet["source"] = "vector"
+
         # 统一字段名：parquet 中的 relationship 统一为 relation
         vector_results = [
             self._normalize_triplet(t) for t in raw_vector_results
@@ -67,6 +83,9 @@ class RAGRetriever:
                 depth=self.graph_hop_depth,
                 max_nodes=self.max_context_triplets * 2,
             )
+            # 标记来源：图扩展
+            for triplet in graph_results:
+                triplet["source"] = "graph"
 
         # 4. 合并并去重
         all_triplets = vector_results + graph_results
@@ -92,9 +111,10 @@ class RAGRetriever:
 
         目前先按 (entity, relation, target) 去重；
         保留语义召回结果在前，图扩展结果在后；
+        若同一三元组同时来自 vector 和 graph，则标记为 "vector+graph"。
         后续可以加入更复杂的排序，如基于 PageRank 或问题相似度。
         """
-        seen = set()
+        seen = {}
         ranked = []
 
         for triplet in triplets:
@@ -104,8 +124,17 @@ class RAGRetriever:
                 triplet.get("target", ""),
             )
             if key in seen:
+                # 同一个三元组同时来自 vector 和 graph
+                existing = seen[key]
+                existing_source = existing.get("source", "")
+                triplet_source = triplet.get("source", "")
+                if existing_source and triplet_source and existing_source != triplet_source:
+                    if "vector" in existing_source and "graph" in existing_source:
+                        pass
+                    else:
+                        existing["source"] = "vector+graph"
                 continue
-            seen.add(key)
+            seen[key] = triplet
             ranked.append(triplet)
 
         return ranked

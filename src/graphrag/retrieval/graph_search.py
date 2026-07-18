@@ -38,7 +38,7 @@ class GraphSearcher:
 
         # 把路径转换为三元组列表
         triplets = []
-        for path, edge_data in paths:
+        for path, _ in paths:
             if len(path) < 2:
                 continue
 
@@ -47,19 +47,19 @@ class GraphSearcher:
                 entity = path[i]
                 target = path[i + 1]
 
-                # 尝试从 KGStore 中获取这条边的关系
-                neighbors = self.store.get_neighbors(entity, direction="out")
-                for nbr, rel, direction in neighbors:
-                    if nbr == target:
-                        triplets.append(
-                            {
-                                "entity": entity,
-                                "relation": rel,
-                                "target": target,
-                                "metadata": edge_data or {},
-                            }
-                        )
-                        break
+                # 从 KGStore 直接读取这条边的 metadata
+                edge_data = self.store.get_edge_metadata(entity, target)
+                if edge_data is None:
+                    continue
+
+                triplets.append(
+                    {
+                        "entity": entity,
+                        "relation": edge_data.get("relationship", ""),
+                        "target": target,
+                        "metadata": edge_data,
+                    }
+                )
 
         return triplets
 
@@ -72,21 +72,4 @@ class GraphSearcher:
         Returns:
             图中实际存在的实体名，找不到返回 None。
         """
-        # 先做精确匹配
-        if name in self.store.backend.graph:
-            return name
-
-        # 再做不区分大小写的匹配
-        name_lower = name.lower().strip()
-        for node in self.store.backend.graph.nodes():
-            if node.lower().strip() == name_lower:
-                return node
-
-        # 最后做包含匹配（找包含 name 的最短节点名）
-        candidates = [
-            node for node in self.store.backend.graph.nodes() if name_lower in node.lower()
-        ]
-        if candidates:
-            return min(candidates, key=len)
-
-        return None
+        return self.store.find_node(name)

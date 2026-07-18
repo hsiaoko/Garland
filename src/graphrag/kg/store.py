@@ -7,18 +7,44 @@ KGStore 本身保持高级接口不变，底层通过 backend 参数切换：
 from typing import Any, Dict, List, Optional, Tuple
 
 from graphrag.kg.backends.base import GraphBackend
-from graphrag.kg.backends.networkx_backend import NetworkXBackend
+from graphrag.kg.backends.csr_backend import CSRBackend
+from graphrag.kg.backends.matrixgraph_backend import MatrixGraphBackend
+
+
+def create_backend_from_config(kg_cfg: Optional[Dict[str, Any]] = None) -> GraphBackend:
+    """根据配置构造图后端实例。
+
+    Args:
+        kg_cfg: ``config["kg"]`` 配置段；为空时默认使用 CSRBackend。
+
+    Returns:
+        GraphBackend 实例。
+    """
+    kg_cfg = kg_cfg or {}
+    backend_name = kg_cfg.get("backend", "csr")
+    if backend_name == "matrixgraph":
+        return MatrixGraphBackend(
+            matrixgraph_root=kg_cfg.get("matrixgraph_root", "third_party/MatrixGraph"),
+            binary_dir=kg_cfg.get("matrixgraph_binary_dir") or None,
+            use_matrixgraph=kg_cfg.get("use_matrixgraph", True),
+        )
+    if backend_name == "csr":
+        return CSRBackend()
+    raise ValueError(f"Unknown kg.backend: {backend_name}. Supported: csr, matrixgraph.")
 
 
 class KGStore:
-    """知识图谱存储。"""
+    """知识图谱存储。
+
+    默认使用 CSR/Attributes 后端，图数据以 ImmutableCSR + Attributes 形式存储。
+    """
 
     def __init__(self, backend: Optional[GraphBackend] = None) -> None:
         """
         Args:
-            backend: 图后端实例。None 时默认使用 NetworkXBackend。
+            backend: 图后端实例。None 时默认使用 CSRBackend。
         """
-        self.backend = backend or NetworkXBackend()
+        self.backend = backend or CSRBackend()
 
     def add_triplet(
         self,
@@ -37,6 +63,20 @@ class KGStore:
     ) -> List[Tuple[str, str, str]]:
         """获取邻居。"""
         return self.backend.get_neighbors(node, direction, relation)
+
+    def has_node(self, name: str) -> bool:
+        """判断节点是否存在。"""
+        return self.backend.has_node(name)
+
+    def find_node(self, name: str) -> Optional[str]:
+        """按名称查找节点。"""
+        return self.backend.find_node(name)
+
+    def get_edge_metadata(
+        self, entity: str, target: str
+    ) -> Optional[Dict[str, Any]]:
+        """获取指定边的元数据。"""
+        return self.backend.get_edge_metadata(entity, target)
 
     def multi_hop_neighbors(
         self,
@@ -73,6 +113,11 @@ class KGStore:
     def load(self, path: str) -> None:
         """加载图。"""
         self.backend.load(path)
+
+    def finalize(self) -> None:
+        """触发后端构建（例如 CSRBackend 构建 ImmutableCSR + Attributes）。"""
+        if hasattr(self.backend, "finalize"):
+            self.backend.finalize()
 
     def stats(self) -> Dict[str, int]:
         """统计。"""

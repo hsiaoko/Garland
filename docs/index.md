@@ -7,7 +7,8 @@
 - [项目架构](architecture.md) — 整体模块划分和数据流
 - [数据层](data.md) — KG 和 QA 数据的加载与统计
 - [知识图谱格式](kg_format.md) — ImmutableCSR + Attributes 设计
-- [图后端](backends.md) — NetworkX / MatrixGraph 后端说明
+- [图后端](backends.md) — CSR / MatrixGraph 后端说明
+- [MatrixGraph 输入输出约定](matrixgraph_io.md) — CSR + Attributes 数据契约与 expand 算子
 - [开发日志](development_log.md) — 功能实现记录
 
 ## 快速开始

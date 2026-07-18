@@ -58,11 +58,15 @@ def _get_nested(config: Dict[str, Any], key_path: str) -> Any:
 def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     """加载 YAML 配置文件。
 
+    默认加载项目根目录下的 ``config/default.yaml``；
+    若显式传入 ``config_path``，则加载指定文件。
+    加载后递归展开 ``${VAR}`` 和 ``${VAR:-default}`` 环境变量。
+
     Args:
         config_path: 配置文件路径。默认为项目根目录下的 config/default.yaml。
 
     Returns:
-        配置字典，其中 `${VAR}` 已被环境变量值替换。
+        配置字典。
     """
     if config_path is None:
         config_path = Path(__file__).resolve().parents[3] / "config" / "default.yaml"

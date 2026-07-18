@@ -51,9 +51,10 @@ parquet 三元组  ──load_kg_sample()──>  DataFrame
                                     ▼
                             KGStore / Backend
                                     │
-                    ┌───────────────┼───────────────┐
-                    ▼               ▼               ▼
-            NetworkXBackend   CSR 本地遍历   MatrixGraph GPU
+                    ┌───────────────┴───────────────┐
+                    ▼                               ▼
+            CSRBackend（默认）              MatrixGraphBackend
+         本地 CSR 遍历 + Attributes          导出给 MatrixGraph GPU
 ```
 
 ## 模块职责

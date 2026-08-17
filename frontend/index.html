@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Garland — Verifiable GraphRAG Q&amp;A</title>
+  <link rel="stylesheet" href="styles.css?v=28" />
+  <script src="https://unpkg.com/vis-network@9.1.9/standalone/umd/vis-network.min.js"></script>
+</head>
+<body>
+  <header id="topbar">
+    <div class="brand">
+      <svg class="brand-logo" viewBox="0 0 48 48" role="img" aria-label="Garland logo">
+        <defs>
+          <linearGradient id="garland-grad" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#34d399" />
+            <stop offset="1" stop-color="#2563eb" />
+          </linearGradient>
+        </defs>
+        <!-- a minimalist garland: 12 leaves around an open circle -->
+        <g fill="url(#garland-grad)">
+          <g transform="rotate(0 24 24)">   <path d="M24 4.5 C 27.2 7.5, 27.2 12, 24 14.5 C 20.8 12, 20.8 7.5, 24 4.5 Z"/></g>
+          <g transform="rotate(30 24 24)">  <path d="M24 4.5 C 27.2 7.5, 27.2 12, 24 14.5 C 20.8 12, 20.8 7.5, 24 4.5 Z"/></g>
+          <g transform="rotate(60 24 24)">  <path d="M24 4.5 C 27.2 7.5, 27.2 12, 24 14.5 C 20.8 12, 20.8 7.5, 24 4.5 Z"/></g>
+          <g transform="rotate(90 24 24)">  <path d="M24 4.5 C 27.2 7.5, 27.2 12, 24 14.5 C 20.8 12, 20.8 7.5, 24 4.5 Z"/></g>
+          <g transform="rotate(120 24 24)"> <path d="M24 4.5 C 27.2 7.5, 27.2 12, 24 14.5 C 20.8 12, 20.8 7.5, 24 4.5 Z"/></g>
+          <g transform="rotate(150 24 24)"> <path d="M24 4.5 C 27.2 7.5, 27.2 12, 24 14.5 C 20.8 12, 20.8 7.5, 24 4.5 Z"/></g>
+          <g transform="rotate(180 24 24)"> <path d="M24 4.5 C 27.2 7.5, 27.2 12, 24 14.5 C 20.8 12, 20.8 7.5, 24 4.5 Z"/></g>
+          <g transform="rotate(210 24 24)"> <path d="M24 4.5 C 27.2 7.5, 27.2 12, 24 14.5 C 20.8 12, 20.8 7.5, 24 4.5 Z"/></g>
+          <g transform="rotate(240 24 24)"> <path d="M24 4.5 C 27.2 7.5, 27.2 12, 24 14.5 C 20.8 12, 20.8 7.5, 24 4.5 Z"/></g>
+          <g transform="rotate(270 24 24)"> <path d="M24 4.5 C 27.2 7.5, 27.2 12, 24 14.5 C 20.8 12, 20.8 7.5, 24 4.5 Z"/></g>
+          <g transform="rotate(300 24 24)"> <path d="M24 4.5 C 27.2 7.5, 27.2 12, 24 14.5 C 20.8 12, 20.8 7.5, 24 4.5 Z"/></g>
+          <g transform="rotate(330 24 24)"> <path d="M24 4.5 C 27.2 7.5, 27.2 12, 24 14.5 C 20.8 12, 20.8 7.5, 24 4.5 Z"/></g>
+        </g>
+        <!-- berries tucked into the gaps between leaves -->
+        <g fill="#f59e0b">
+          <circle cx="24" cy="9.5" r="1.4" transform="rotate(45 24 24)"/>
+          <circle cx="24" cy="9.5" r="1.4" transform="rotate(135 24 24)"/>
+          <circle cx="24" cy="9.5" r="1.4" transform="rotate(225 24 24)"/>
+          <circle cx="24" cy="9.5" r="1.4" transform="rotate(315 24 24)"/>
+        </g>
+      </svg>
+      <div>
+        <h1>Garland</h1>
+        <p class="subtitle" data-i18n="subtitle">Verifiable GraphRAG — every answer ships with its evidence &amp; reasoning chain</p>
+      </div>
+    </div>
+    <div class="legend">
+      <span class="legend-title" data-i18n="legend_confidence">Confidence</span>
+      <span class="pill conf-reproducible cap-badge" data-i18n-title="cap_tip_reproducible" title="REPRODUCIBLE — deterministic computation over KG attributes; exactly replayable.">reproducible</span>
+      <span class="pill conf-contributory cap-badge" data-i18n-title="cap_tip_contributory" title="CONTRIBUTORY — contributory evidence; no causal guarantee.">contributory</span>
+      <span class="pill conf-associative cap-badge" data-i18n-title="cap_tip_associative" title="ASSOCIATIVE — statistical association only; not causal.">associative</span>
+      <span class="pill conf-insufficient cap-badge" data-i18n-title="cap_tip_insufficient" title="INSUFFICIENT — not enough verified evidence.">insufficient</span>
+    </div>
+    <button id="graph-btn" class="lang-btn" data-i18n="graph_overview">Graph Overview</button>
+    <button id="rules-btn" class="lang-btn" data-i18n="rule_library">Rule Library</button>
+    <button id="lang-toggle" class="lang-btn" title="Switch language / 切换语言">中文</button>
+    <div id="backend-status" class="backend-status" data-i18n-title="backend_tip" title="backend status">●</div>
+  </header>
+
+  <!-- slide-in drawers: graph meta & dataset-wide rule library -->
+  <div id="drawer-overlay" class="drawer-overlay hidden"></div>
+  <aside id="graph-drawer" class="drawer hidden" aria-label="Graph overview">
+    <div class="drawer-head">
+      <h2 data-i18n="graph_overview">Graph Overview</h2>
+      <button class="link-btn drawer-close" data-drawer="graph-drawer">✕</button>
+    </div>
+    <div class="drawer-body" id="graph-drawer-body"></div>
+  </aside>
+  <aside id="rules-drawer" class="drawer hidden" aria-label="Rule library">
+    <div class="drawer-head">
+      <h2 data-i18n="rule_library">Rule Library</h2>
+      <button class="link-btn drawer-close" data-drawer="rules-drawer">✕</button>
+    </div>
+    <p class="drawer-desc" data-i18n="rules_desc">
+      Dataset-wide graph association rules (GARs) verified on the KG — reused to guide and justify answers.
+    </p>
+    <div class="drawer-body" id="rules-drawer-body"></div>
+  </aside>
+
+  <main id="layout">
+    <!-- ============ Chat panel ============ -->
+    <section id="chat-panel" class="panel">
+      <div class="panel-header">
+        <h2 data-i18n="panel_chat">Chat</h2>
+        <select id="sample-picker" title="Load a precomputed query">
+          <option value="" data-i18n="sample_default">Sample queries…</option>
+        </select>
+      </div>
+      <div id="messages" class="messages">
+        <div class="empty-hint" data-i18n="chat_empty">
+          Ask a question, or pick a precomputed sample to inspect how the answer is
+          backed by graph evidence and a replayable reasoning chain.
+        </div>
+      </div>
+      <form id="ask-form">
+        <input id="ask-input" type="text" data-i18n-ph="ask_placeholder" placeholder="Ask about the filings…" autocomplete="off" />
+        <button type="submit" id="ask-btn" data-i18n="send">Send</button>
+      </form>
+    </section>
+
+    <!-- ============ Reasoning chain panel ============ -->
+    <section id="chain-panel" class="panel">
+      <div class="panel-header"><h2 data-i18n="panel_chain">Reasoning Chain</h2><span id="chain-summary" class="panel-meta"></span></div>
+
+      <div class="stage-label">① Int</div>
+      <div id="intent-card" class="intent-card hidden">
+        <h3><span data-i18n="intent">Intent</span> <span id="intent-type" class="pill type-pill"></span></h3>
+        <div class="intent-grid">
+          <div><label data-i18n="target">Target</label><p id="intent-target"></p></div>
+          <div><label data-i18n="objects">Objects</label><p id="intent-objects"></p></div>
+          <div><label data-i18n="tickers">Tickers</label><p id="intent-tickers"></p></div>
+          <div><label data-i18n="time_window">Time window</label><p id="intent-time"></p></div>
+          <div id="intent-y-row" class="hidden"><label data-i18n="intent_y">Y (phenomenon)</label><p id="intent-y"></p></div>
+          <div id="intent-xhints-row" class="hidden"><label data-i18n="intent_xhints">X hints (drivers)</label><p id="intent-xhints"></p></div>
+        </div>
+        <div id="intent-constraints"></div>
+      </div>
+
+      <div class="stage-label">② Plan</div>
+      <ol id="plan-steps" class="plan-steps hidden"></ol>
+      <div id="plan-subs" class="plan-subs hidden"></div>
+
+      <div class="stage-label">③ Ret</div>
+      <div id="ret-section" class="ret-section hidden"></div>
+
+      <div class="stage-label">④ Ind ⇄ Ver</div>
+      <div id="chain-groups" class="chain-groups">
+        <div class="empty-hint" data-i18n="chain_empty">The candidate-rule DAG (Int → Plan → Ret ∪ (Ind → Ver)* → Syn) appears here.</div>
+      </div>
+
+      <div class="stage-label">⑤ Syn</div>
+      <div id="syn-section" class="syn-section hidden"></div>
+    </section>
+
+    <!-- ============ Motif panel (selected GAR: topology + dependency) ============ -->
+    <section id="rule-panel" class="panel">
+      <div class="panel-header"><h2 data-i18n="panel_rule">Motif</h2></div>
+      <div id="rule-empty" class="empty-hint" data-i18n="rule_empty">Select a rule node in the reasoning chain to inspect its pattern and dependency.</div>
+
+      <div id="candidate-detail" class="candidate-detail hidden">
+        <div class="cd-head">
+          <h3 id="cd-title"></h3>
+          <span id="cd-status" class="pill"></span>
+          <span id="cd-cap" class="pill hidden"></span>
+        </div>
+
+        <!-- top row: motif topology Q[x̄] as a graph pattern -->
+        <div class="motif-row">
+          <div class="motif-label" data-i18n="motif_topology">Topology</div>
+          <div id="motif-view" class="motif-view"></div>
+          <div class="cd-tags">
+            <span id="cd-operator" class="tag"></span>
+          </div>
+        </div>
+
+        <!-- bottom row: attribute dependency X₁∧X₂∧… → Y -->
+        <div class="motif-row">
+          <div class="motif-label" data-i18n="motif_dependency">Dependency</div>
+          <div class="gar-block">
+            <div class="gar-notation" id="gar-notation"></div>
+            <div class="gar-deps">
+              <div class="gar-row">
+                <span class="gar-label" data-i18n="gar_x">X (premise)</span>
+                <p id="gar-x"></p>
+                <p class="gar-gloss hidden" id="gar-x-gloss"></p>
+              </div>
+              <div class="gar-implies">⟹</div>
+              <div class="gar-row">
+                <span class="gar-label" data-i18n="gar_y">Y (consequent)</span>
+                <p id="gar-y"></p>
+                <p class="gar-gloss hidden" id="gar-y-gloss"></p>
+              </div>
+            </div>
+            <div class="gar-threshold" id="gar-threshold"></div>
+          </div>
+          <div class="metrics">
+            <div class="metric"><label>support</label><div class="bar"><div id="m-support" class="bar-fill"></div></div><span id="m-support-v"></span></div>
+            <div class="metric"><label>confidence</label><div class="bar"><div id="m-confidence" class="bar-fill"></div></div><span id="m-confidence-v"></span></div>
+            <div class="metric"><label>coverage</label><div class="bar"><div id="m-coverage" class="bar-fill"></div></div><span id="m-coverage-v"></span></div>
+          </div>
+          <p id="cd-unknown" class="cd-unknown hidden"></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ Matched instances panel ============ -->
+    <section id="graph-panel" class="panel">
+      <div class="panel-header">
+        <h2 data-i18n="panel_graph">Verification</h2>
+        <div class="seg" id="evidence-scope">
+          <button data-scope="selected" class="seg-btn active" data-i18n="scope_selected">Selected rule</button>
+          <button data-scope="all" class="seg-btn" data-i18n="scope_all">All supported</button>
+        </div>
+      </div>
+
+      <div id="graph-stats" class="graph-stats"></div>
+      <div id="evidence-graph" class="evidence-graph">
+        <div class="empty-hint" data-i18n="graph_empty">The verification oracle's evidence renders here — matched KG instances, provenance quotes, backtest windows, or action samples.</div>
+      </div>
+      <div id="evidence-list" class="evidence-list hidden"></div>
+      <div id="edge-detail" class="edge-detail hidden">
+        <div class="cd-head">
+          <h3 id="ed-title"></h3>
+          <button id="ed-close" class="link-btn">✕</button>
+        </div>
+        <p id="ed-relation" class="ed-relation"></p>
+        <div id="ed-flags" class="cd-tags"></div>
+        <blockquote id="ed-chunk" class="ed-chunk"></blockquote>
+        <div id="ed-citation" class="ed-citation"></div>
+      </div>
+    </section>
+  </main>
+
+  <script src="js/i18n.js?v=28"></script>
+  <script src="js/api.js?v=28"></script>
+  <script src="js/overview.js?v=28"></script>
+  <script src="js/graph.js?v=28"></script>
+  <script src="js/chain.js?v=28"></script>
+  <script src="js/app.js?v=28"></script>
+</body>
+</html>

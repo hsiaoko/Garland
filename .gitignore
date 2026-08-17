@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# IDE
+.vscode/
+.idea/
+
+# Outputs / models / data
+outputs/
+*.pkl
+*.faiss
+*.bin
+*.pt
+
+# Secrets
+.env
+*.key
+
+# Data (原始数据较大，不提交）
+data/
+!data/.gitkeep
+
+# Logs / cache
+*.log
+.pytest_cache/
+
+# Third-party (910MB, 独立 git 仓库)
+third_party/

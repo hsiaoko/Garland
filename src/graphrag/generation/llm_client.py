@@ -1,4 +1,5 @@
 """LLM 客户端封装，兼容 OpenAI 格式。"""
+import time
 from typing import Dict, Optional
 
 
@@ -17,6 +18,8 @@ class LLMClient:
         api_key: Optional[str] = None,
         temperature: float = 0.0,
         max_tokens: int = 512,
+        timeout: float = 120.0,     # 单次请求超时（秒），防止 API 挂死阻塞批处理
+        max_retries: int = 2,       # 超时/API 错误后的重试次数
     ) -> None:
         self.provider = provider
         self.model = model
@@ -24,6 +27,8 @@ class LLMClient:
         self.api_key = api_key
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.timeout = timeout
+        self.max_retries = max_retries
         self.client = None
 
     def _lazy_init(self) -> None:
@@ -45,10 +50,14 @@ class LLMClient:
         self.client = openai.OpenAI(
             base_url=self.api_base,
             api_key=self.api_key or "sk-no-key-required",
+            timeout=self.timeout,
         )
 
     def chat(self, messages: list) -> str:
         """传入对话消息，返回模型回复文本。
+
+        超时或 API 错误时按 max_retries 重试（间隔递增），
+        全部失败抛异常，由上层决定跳过或降级。
 
         Args:
             messages: OpenAI 风格的消息列表，如 [
@@ -61,14 +70,22 @@ class LLMClient:
         """
         self._lazy_init()
 
-        response = self.client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            temperature=self.temperature,
-            max_tokens=self.max_tokens,
-        )
-
-        return response.choices[0].message.content or ""
+        last_err = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = self.client.chat.completions.create(
+                    model=self.model,
+                    messages=messages,
+                    temperature=self.temperature,
+                    max_tokens=self.max_tokens,
+                )
+                return response.choices[0].message.content or ""
+            except Exception as e:
+                last_err = e
+                print(f"  [LLM] request failed ({type(e).__name__}), "
+                      f"retry {attempt + 1}/{self.max_retries}", flush=True)
+                time.sleep(2 * (attempt + 1))
+        raise last_err
 
     def complete(self, prompt: str) -> str:
         """单轮补全。

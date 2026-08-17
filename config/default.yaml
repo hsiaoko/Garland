@@ -7,44 +7,61 @@ data:
 
 # 采样与规模控制（因为全图 1751 万三元组太大，先采样做实验）
 sampling:
-  # KG 采样：每个 parquet 文件最多读取多少行；0 表示不限制（不建议初学时设 0）
-  kg_rows_per_file: 1000
+  # KG 采样：每个 parquet 文件最多读取多少行；0 表示不限制（加载全量）
+  kg_rows_per_file: 100000
   # QA 实验时最多用多少条问题
-  qa_limit: 20
+  qa_limit: 1
 
 # 图存储与图计算后端
 kg:
-  # 后端：csr（基于 ImmutableCSR + Attributes 的纯 Python 实现）
-  backend: "csr"
-  # MatrixGraph 相关配置（后续对接 GPU 加速时再用）
+  # 后端：
+  #   - csr        : 基于 ImmutableCSR + Attributes 的纯 Python 实现
+  #   - matrixgraph: 继承 CSRBackend，WCC/PageRank 调用 MatrixGraph GPU 二进制
+  backend: "matrixgraph"
+  # MatrixGraph 相关配置（backend=matrixgraph 时生效）
   matrixgraph_root: "third_party/MatrixGraph"
-  matrixgraph_build_dir: "third_party/MatrixGraph/build"
+  matrixgraph_binary_dir: ""  # 空表示使用 <matrixgraph_root>/bin
+  use_matrixgraph: true        # false 时强制回退到 Python CSR
   # 是否保存构建好的图
   save_graph: true
   graph_path: "outputs/kg_graph_csr.pkl"
 
 # 向量索引
 indexing:
-  # 文本嵌入模型（本地，无需联网也可运行）
+  # 当前使用的索引名称（run_qa.py 默认加载；build_index.py 可用 --index-name 覆盖）
+  index_name: "all-MiniLM-L6-v2"
+  # 多索引根目录，实际索引保存在 {index_dir}/{index_name}/
+  index_dir: "outputs/indexes"
+  # 文本嵌入模型（build_index.py 可用 --embedding-model 覆盖）
   embedding_model: "sentence-transformers/all-MiniLM-L6-v2"
-  # 编码设备：cpu / cuda / cuda:0；默认 cpu 避免显存不足
-  device: "cpu"
-  # 向量索引保存路径
+  # 嵌入后端：sentence-transformers / vllm
+  backend: "vllm"
+  # vLLM 的 GPU 显存利用率（仅 backend=vllm 时有效）
+  gpu_memory_utilization: 0.5
+  # 最大序列长度（仅 backend=vllm 时有效，None 表示不限制）
+  max_model_len: 8192
+  # MRL 截取维度，如 128；None 表示不截取
+  mrl_dim: 128
+  # 编码设备：cpu / cuda / cuda:0；CPU 无显存限制但速度慢
+  device: "cuda"
+  # 向量索引保存路径（未设置 index_name 时回退使用）
   index_path: "outputs/vector_index.faiss"
-  # 元数据保存路径
+  # 元数据保存路径（未设置 index_name 时回退使用）
   metadata_path: "outputs/index_metadata.json"
-  # 批量大小
-  batch_size: 256
+  # 批量大小（CPU 无显存限制，内存充足时可设 1024-2048）
+  batch_size: 1024
   # 是否使用 GPU 加速 FAISS
   use_gpu: false
   # GPU 设备号
-  gpu_id: 0
+  gpu_id: 2
 
 # 检索
 retrieval:
+  # 检索模式：vector_only = 只用向量索引（纯 RAG）；hybrid = 向量 + 图扩展（完整 GraphRAG）
+  mode: "hybrid"
   # 向量召回 top-k
   vector_top_k: 10
-  # 图扩展深度（0 表示只做向量召回，1/2 表示多跳扩展）
+  # 图扩展深度（0 表示只做向量召回，1/2 表示多跳扩展；mode=vector_only 时忽略）
   graph_hop_depth: 2
   # 每个节点最多保留多少条上下文
   max_context_triplets: 50
@@ -52,11 +69,11 @@ retrieval:
 # 生成
 generation:
   # 默认使用本地兼容 OpenAI 接口；可改为 openai / ollama 等
-  provider: null
-  model: null
+  provider: "openai"
+  model: 'deepseek-v4-flash'
   # 若使用官方 DeepSeek，可改为 'https://api.deepseek.com'
-  api_base: null
-  api_key: null
+  api_base: 'http://tokenapi.grandhoo.com:3000/v1'
+  api_key: "${PIOD_API_KEY}"
   temperature: 0.0
   max_tokens: 512
 

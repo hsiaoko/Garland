@@ -17,7 +17,6 @@ dependencies = [
     "pandas",
     "pyarrow",
     "pyyaml",
-    "networkx",
     "scikit-learn",
     "sentence-transformers",
     "faiss-cpu",

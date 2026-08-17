@@ -40,7 +40,7 @@
 ├── src/graphrag/           # 核心代码
 │   ├── data/               # 数据加载
 │   ├── kg/                 # 知识图谱存储与构建
-│   │   ├── backends/       # 图计算后端（NetworkX / MatrixGraph）
+│   │   ├── backends/       # 图计算后端（CSR / MatrixGraph）
 │   │   ├── formats/        # 图存储格式（ImmutableCSR + Attributes）
 │   │   ├── converters/     # 数据格式转换器
 │   │   ├── store.py        # KGStore 统一入口
@@ -89,9 +89,8 @@ pip install -r requirements.txt
 1. **数据层**：学会加载 parquet 三元组和 QA JSON。
 2. **图存储层**：
    - 用 `KGStore` 统一接口管理三元组；
-   - 底层可切换两种后端：
-     - `NetworkXBackend`：本地验证，动态增删；
-     - `MatrixGraphBackend`：内部基于 `ImmutableCSR + Attributes` 做本地遍历，需要高性能时导出给 `third_party/MatrixGraph` 做 GPU 加速。
+   - 默认使用 `CSRBackend`：基于 `ImmutableCSR + Attributes` 的纯 Python 实现，所有拓扑计算直接走 CSR；
+   - 后续可切换 `MatrixGraphBackend`，把同一份 CSR 导出给 `third_party/MatrixGraph` 做 GPU 加速。
    - 用 `converters/dataframe_converter.py` 把 parquet 三元组转成 CSR + Attributes。
 3. **索引层**：给 chunk_text 生成向量，建 FAISS 向量索引。
 4. **检索层**：先做语义检索召回子图，再做图扩展（multi-hop）。
@@ -100,10 +99,10 @@ pip install -r requirements.txt
 
 ## 关于 MatrixGraph 后端
 
-`third_party/MatrixGraph` 是一个 C++/CUDA 图计算库，提供 GPU 加速的 BFS、PageRank、WCC、子图同构等算法。为了在学习过程中既能快速本地验证，又能对接高性能图计算，项目把图操作抽象为 `GraphBackend` 接口：
+`third_party/MatrixGraph` 是一个 C++/CUDA 图计算库，提供 GPU 加速的 BFS、PageRank、WCC、子图同构等算法。项目把图操作抽象为 `GraphBackend` 接口：
 
-- `NetworkXBackend`：纯 Python 实现，默认启用，跑通整个流程不需要编译 MatrixGraph。
-- `MatrixGraphBackend`：内部用 NumPy 实现 `ImmutableCSR` 拓扑 + 列式 `Attributes` 属性，格式与 MatrixGraph 二进制兼容；基础遍历用本地 CSR 完成，大规模计算时导出给 MatrixGraph GPU 算法。
+- `CSRBackend`：默认启用，基于 `ImmutableCSR + Attributes` 的纯 Python 实现，跑通整个流程不需要编译 MatrixGraph；`chunk_text` 等边属性统一存在 CSR 边属性表里，避免重复存储。
+- `MatrixGraphBackend`：接口占位，后续可在 `CSRBackend` 基础上扩展，把 CSR 导出给 MatrixGraph 调用 GPU 算法。
 
 切换后端只需修改 `config/default.yaml` 中的 `kg.backend`。
 

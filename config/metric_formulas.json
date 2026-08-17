@@ -1,0 +1,45 @@
+{
+  "_comment": "指标公式库：lookup=披露值（别名归一+章节提示）；ratio=推导指标 a/b；sum=部件求和。verifier._verify_metric 在关键词直查失败时按此分解。",
+  "formulas": [
+    {
+      "name": "weighted-average discount rate for pension benefits",
+      "type": "lookup",
+      "aliases": ["weighted average discount rate", "discount rate"],
+      "section_hint": "Pension Benefits",
+      "note": "精算假设（披露值，不可从表内其他数字推导）：参照高质量公司债收益率曲线按负债久期选定；加权平均跨计划按 PBO 加权"
+    },
+    {
+      "name": "profit margin",
+      "type": "ratio",
+      "numerator": ["segment profit", "operating profit", "profit"],
+      "denominator": ["segment revenue", "total sales and revenues", "revenue", "sales"],
+      "note": "margin = profit / revenue"
+    },
+    {
+      "name": "operating margin",
+      "type": "ratio",
+      "numerator": ["operating profit", "operating income"],
+      "denominator": ["revenue", "net sales", "total revenue", "sales"],
+      "note": "operating margin = operating profit / revenue"
+    },
+    {
+      "name": "effective tax rate",
+      "type": "ratio",
+      "numerator": ["income tax expense", "provision for income taxes", "income tax provision"],
+      "denominator": ["pre-tax income", "income before income taxes", "earnings before income taxes"],
+      "note": "ETR = income tax expense / pre-tax income"
+    },
+    {
+      "name": "net effect of hedging",
+      "type": "sum",
+      "parts": ["hedging gains", "hedging gain", "gains on derivatives", "derivative gains"],
+      "note": "net effect = Σ 对冲损益部件（如 328M + 78M = 406M）"
+    },
+    {
+      "name": "revenue growth",
+      "type": "compare",
+      "aliases": ["revenue", "total revenue", "net sales", "total sales and revenues"],
+      "note": "growth = (revenue_b - revenue_a) / revenue_a"
+    }
+  ]
+}

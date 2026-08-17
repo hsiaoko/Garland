@@ -22,6 +22,23 @@ def main():
     parser.add_argument("--config", default=None, help="Path to config YAML.")
     parser.add_argument("--limit", type=int, default=None, help="Number of questions to run.")
     parser.add_argument("--output", default=None, help="Path to write predictions JSON.")
+    parser.add_argument(
+        "--mode",
+        choices=["vector_only", "hybrid", "entity_link", "hybrid_entity"],
+        default=None,
+        help="Retrieval mode: vector_only = pure RAG, hybrid = vector + graph expansion, "
+        "entity_link = entity linking + graph traversal, hybrid_entity = vector + entity linking. Overrides config.",
+    )
+    parser.add_argument(
+        "--index-name",
+        default=None,
+        help="Index name to load from {index_dir}/{index_name}/. Overrides config.",
+    )
+    parser.add_argument(
+        "--embedding-model",
+        default=None,
+        help="Override embedding model name for query encoding. Overrides config.",
+    )
     args = parser.parse_args()
 
     total_start = time.time()
@@ -38,23 +55,37 @@ def main():
     print(f"[QA] Graph loaded in {time.time() - t0:.2f}s")
 
     indexing_cfg = config.get("indexing", {})
+    index_name = args.index_name or indexing_cfg.get("index_name")
     t0 = time.time()
+    model_name = args.embedding_model or indexing_cfg.get(
+        "embedding_model", "sentence-transformers/all-MiniLM-L6-v2"
+    )
     embedder = Embedder(
-        model_name=indexing_cfg.get("embedding_model", "sentence-transformers/all-MiniLM-L6-v2"),
+        model_name=model_name,
         device=indexing_cfg.get("device", "cpu"),
+        backend=indexing_cfg.get("backend", "sentence-transformers"),
+        gpu_memory_utilization=indexing_cfg.get("gpu_memory_utilization", 0.8),
+        max_model_len=indexing_cfg.get("max_model_len"),
+        mrl_dim=indexing_cfg.get("mrl_dim"),
     )
     # 触发一次 embedder 加载，让模型真正初始化
     _ = embedder.dim
     print(f"[QA] Embedder initialized in {time.time() - t0:.2f}s")
 
     t0 = time.time()
+    if index_name:
+        from graphrag.pipeline.index_pipeline import _resolve_index_paths
+        index_path, metadata_path = _resolve_index_paths(config, index_name)
+    else:
+        index_path = get_path(config, "indexing.index_path")
+        metadata_path = get_path(config, "indexing.metadata_path")
     vector_index = VectorIndex.load(
-        str(get_path(config, "indexing.index_path")),
-        str(get_path(config, "indexing.metadata_path")),
+        str(index_path),
+        str(metadata_path),
         use_gpu=indexing_cfg.get("use_gpu", False),
         gpu_id=indexing_cfg.get("gpu_id", 0),
     )
-    print(f"[QA] Vector index loaded in {time.time() - t0:.2f}s")
+    print(f"[QA] Vector index loaded in {time.time() - t0:.2f}s (index={index_name or 'default'})")
 
     # 2. 构建检索器
     t0 = time.time()
@@ -62,14 +93,16 @@ def main():
     graph_searcher = GraphSearcher(kg_store)
 
     retrieval_cfg = config.get("retrieval", {})
+    mode = args.mode or retrieval_cfg.get("mode", "hybrid")
     retriever = RAGRetriever(
         semantic_searcher=semantic_searcher,
         graph_searcher=graph_searcher,
         vector_top_k=retrieval_cfg.get("vector_top_k", 10),
         graph_hop_depth=retrieval_cfg.get("graph_hop_depth", 2),
         max_context_triplets=retrieval_cfg.get("max_context_triplets", 50),
+        mode=mode,
     )
-    print(f"[QA] Retriever built in {time.time() - t0:.2f}s")
+    print(f"[QA] Retriever built in {time.time() - t0:.2f}s (mode={mode})")
 
     # 3. 构建生成器
     t0 = time.time()

@@ -1809,3 +1809,1172 @@ responsibilities?"）的答案不是 GAR 可刻画的：gold 的修辞连接
   形状同 gold（增长 ↔ CEO 职责域），强度诚实（interpretive 标注）；
 - 规则层该子目标保持 UNKNOWN（文本无显式陈述，判断正确），
   组装只发生在 Syn 的 interpretive 许可下，部件全部可溯源。
+
+## 2026-08-17（十一）：Syn 证据池复用——撤掉 Syn 阶段的重新检索
+
+### 动机（用户提出）
+
+Ret 在过程中已经检索了与实体相关的知识，这些事实应与 verified
+motif 一起直接喂给 Syn，**不重新检索**。（十）的 `_neighborhood_facts`
+在 Syn 阶段又开了一条 query-aware k-hop 检索通道，是冗余的第二检索路径。
+
+### 关键观察
+
+开放型/关系型子问题需要的组装材料（如 Cisco 题的 Robbins 职责事实）
+本来就经 Ret 进过管线：fact_lookup 图直查未命中后的 `_vector_facts`
+回退、existential 目标的 `_vector_facts + graph_facts`，都经 `_collect`
+收进 `ret_facts`（跨目标去重并集）。Syn 只需复用这个池子。
+
+### 实现
+
+- controller.answer()：删除 `_neighborhood_facts` 调用（方法一并删除），
+  Syn 的上下文材料改为 `ret_facts` 证据池；日志打
+  `[Syn] evidence pool: N facts from Ret (no re-retrieval)`；
+  trace 不再产 `graph_context` 键；
+- synthesizer：`synthesize`/`render_text` 的 `graph_context` 通道改为
+  `pool`；`_neighborhood_block` 替换为 `_pool_block`（复用
+  `_retrieved_quotes` 渲染 chunk 引文 + 图三元组，limit 10），段落标题
+  "Retrieved evidence pool (gathered by Ret during the run, UNVERIFIED
+  context)"；SYN_PROMPT 的 interpretive 组装许可措辞同步指向证据池；
+- 不变量保持：池中事实一律 UNVERIFIED 标注，interpretive 措辞上限、
+  归因要求、禁止断言证据外因果——三条规则不变。
+
+### 与（十）的差异
+
+（十）的邻域通道覆盖的边角情形（某实体只出现在 anchor 目标、全程未触发
+Ret）由池子天然放弃：没检索到就是没有，宁可没有上下文也不为 Syn 单独
+开检索——保持"Ret 是唯一检索层"的单层结构。
+
+### live 验证（outputs/ask_pool_cisco.json，234.2s）
+
+- 机制按设计工作：`[Syn] evidence pool: 15 facts from Ret
+  (no re-retrieval)`，数值三结论 reproducible（-$701M / -8.33%，
+  strong=True），与（十）的运行一致；
+- Syn 确实在池子上推理：回答显式引用"The retrieved evidence pool
+  contains only signatures pages and MD&A excerpts"作为拒答依据；
+- 本把 Ret 手气差：fact_lookup 回退的 `_vector_facts` 以 "executive
+  responsibilities as disclosed in filings" 为查询，命中的是签名页
+  （含 Robbins 签名）而非（十）那把命中的 p16 职责段——规则层与 Syn
+  双双诚实 UNKNOWN，无幻觉。这是 Ret 检索质量波动（Plan 给的目标文本
+  逐 run 不同），不是池化机制的回归；改进方向是存在性检索的查询改写
+  （实体+职位关键词）或签名页/目录页过滤。
+
+### 附：`[LLM] empty response` 根因（已实证修复）
+
+- 现象：Plan 阶段连续 3 次空响应 → 降级为单 association/general 目标
+  （planner.py:352 的兜底），整题进 Ind→Ver，结果不可用；
+- 实证：curl 直测网关，`max_tokens=512` 时 `finish_reason=length`、
+  `content` 为空、`reasoning_tokens=512`——deepseek-v4-flash 是推理
+  模型，思考 token 计入 max_tokens；`chat()` 对 HTTP 200 空 content
+  不抛异常（`or ""`），只有 `_chat_retry` 兜底；
+- **只加大预算不够**：ask.py 本来就硬编码 8192，仍 6 连空——真实 Plan
+  prompt 直测 reasoning 用掉 6119 token，思考长度逐次波动，超预算那次
+  content 就是空串。间歇性 = 思考长度波动，与 prompt 复杂度正相关；
+- 修复：`LLMClient(disable_thinking=True)` → 请求体带
+  `thinking: {"type": "disabled"}`（网关支持；`reasoning_effort: "low"`
+  也可但仍有 2.8k 思考）。结构化 JSON 任务不需要长思考：关思考后
+  真实 Plan prompt 3.1s 返回合法 JSON（原 54.7s），空 content 根除；
+- 接线：config/default.yaml `generation.disable_thinking: true`，
+  7 个 LLMClient 调用点（ask/run_agq/run_qa/llm_judge/evaluate_* /
+  frontend server）统一透传。
+
+## 2026-08-17（十二）：知识覆盖审计 + 全量建图 + 逐调用思考控制
+
+### 审计结论（用户问"是不是图谱/外部知识没构建好"）
+
+- **chunk 向量索引是全的**：bge-m3-chunks / bge-m3-chunks-1024 均为
+  1,384,513 chunks，与数据总量一致；
+- **指标表 15,806,051 行**；graph_meta.json 本来就扫全量 parquet
+  （num_triplets=17,513,372），无需重建；
+- **图是采样构建**：`sampling.kg_rows_per_file=100000` → 每文件截断，
+  实际加载 10.3M/17.5M 三元组（58.8%），pickle 1.67M 节点 / 3.92M 有向边；
+- **生数据有知识，构建丢了**（用户怀疑证实）：全量 KG 里 Robbins 人事
+  关系很全——`charles h. robbins -[holds_position]-> chair and chief
+  executive officer`（CSCO_10k_2022）、`works_for→csco`（2024）、
+  `csco -[appoints]-> charles h. robbins`（2022）、`lead/is_executive_of/
+  guides_on` 等（2014–2024）；采样图里 Robbins 只剩
+  `blk -[discloses]-> robbins` 一条边。
+
+### 全量重建
+
+- builder.py：iterrows → itertuples（纯加速，17.5M 行从小时级到分钟级）；
+- 新增 scripts/rebuild_graph.py（只建图不动向量索引，默认全量）；
+- config `kg_rows_per_file: 100000 → 0`（全量）；旧 pickle 备份为
+  outputs/kg_graph_csr_sampled59.pkl.bak；
+- 机器资源充足（336GB 可用内存），全量图估计 ~2.8GB pickle。
+
+### 转换器向量化（重建从小时级到 4.4 分钟）
+
+- 瓶颈：`build_node_attributes` 对 17.5M 行跑三轮 `iterrows`（首现赋值/
+  min 年份/类型投票），`build_edge_attributes` 对 ~6.7M 去重边再跑一轮——
+  `iterrows` 2-5 万行/秒，合计 6000 万+ 次行访问；
+- 向量化：节点属性改 `concat(头尾出现表) + map(name_to_id) +
+  np.minimum.at + groupby 众数`（name↔id 双射，names 直接由 id_to_name
+  生成）；边属性改 numpy 花式索引 `arr[order] = values` 按 CSR 边序
+  一次重排（localid_by_globalid 直接数组取值）；
+- 小样本语义验证：首现年份、类型众数、去重边取首行、CSR 边序映射全对；
+- 实测全量重建总耗时 4.4 分钟（load 44s + buffer 86s + finalize 129s +
+  save 5.5s），finalize 从小时级到 129s；
+- 新图：2,477,375 节点 / 6,191,643 边 / 19,873 关系（采样图为 1.67M /
+  3.92M），pickle 2.72GB；Robbins 全部人事边已进图
+  （holds_position→chair and CEO、works_for→csco 等 19 条邻居）。
+  注意 CSR 是拓扑投影：同 (entity,target) 对只留首条关系，
+  csco→robbins 的 appoints 被 discloses 占槽——多边关系在边属性层
+  只有首条，这是转换器既有语义，非本次引入。
+
+### 逐调用思考控制（关思考的副作用修正）
+
+- 关思考复测（outputs/ask_nothink_cisco.json）：Int/Plan/Ind 再无空响应，
+  Robbins 职责存在性核验 SUPPORTED（命中 CSCO_10k_2017 p16 原句）；
+  但数值消歧 5/5 保守化判 none（开思考时能稳定选对簇）——
+  判断类任务需要思考，结构化抽取不需要；
+- LLMClient.chat 增加 `disable_thinking` 逐次覆盖参数（None=实例默认）；
+- verifier._llm_pick（数值消歧）显式 `disable_thinking=False` 开思考。
+
+### 端到端验收（outputs/ask_existthink_cisco.json，386.6s）
+
+全量图 + 逐调用思考控制 + 证据池复用 + `_entity_facts` 后，Cisco 复合题
+三个验收点全过：
+
+1. 数值消歧 4/4 选对簇（8,417M/7,716M，strong=True，reproducible）；
+2. Robbins 职责 SUPPORTED(associative)——确认证据是图边
+   `(charles h. robbins)-[holds_position]->(chairman and chief executive
+   officer)`，全量建图 + `_entity_facts`（点名实体邻边按内容词重合排序
+   进证据窗口）+ 存在性判断开思考三件套缺一不可：采样图没这条边（v 系列
+   第一轮）、有边但被 cisco 大度节点挤出窗口（v2 前）、进了窗口但关思考
+   的 LLM 对三元组证据太字面判不确认（v2）；
+3. 关系子问题规则层 UNKNOWN（KG 无 Robbins→APJC 因果 motif，判断正确），
+   Syn 输出 interpretive 组装："falls within the scope of his overall CEO
+   oversight, but the evidence does not establish causation or a specific
+   mechanism"——形状同 gold（增长 ↔ CEO 职责域），强度诚实。
+
+配套改动：`_EXIST_PROMPT` 增加三元组证据的阅读说明（(e)-[r]->(t) 读作
+事实陈述；角色/职位证据算确认职责类 claim）；存在性核验与数值消歧同为
+"判断类调用"强制开思考。后台任务脱离 CLI 会话的方法：setsid + nohup +
+输出重定向到 outputs/logs/（任务不受 CLI 退出影响）。
+
+## 2026-08-18（十三）：方向词归位 + 分析师 skill pack
+
+### 退化规则修复（"形同虚设"问题）
+
+- 症状：多边 motif 候选把方向词（negatively_impacts）钉死在 X 谓词和
+  模式边里，p₀ 只剩 t1.target_type='FIN_METRIC' 类型检查——不可证伪；
+- 根因：CONSTRUCT_PROMPT 硬约束 2/3（方向只在 p₀）与 shape-3 示例自相
+  矛盾（示例把方向写进了 X 和 pattern），LLM 模仿示例；
+- 修复：① 示例重写为正确形态（方向在 p₀，pattern 边不带 relationship）；
+  ② verifier._repair_direction_form 兜底——检测 p₀ 是类型/话题谓词且
+  方向词在 X/模式边中 → 方向挪回 p₀、话题 p₀ 并入 X、模式边放开关系；
+  多边反循环（p₀ 测方向 + 模式边同关系预过滤）一并放开；
+  修复记 evidence.repair_note（可审计）；单测覆盖 AIG 题退化形态；
+- 验证（ask_dirfix_aig）：LLM 直接产出正确形式（修复未触发即已正确），
+  规则变为 φ = Q[t0,t1](话题约束 → t1.relationship='negatively_impacts')。
+
+### 分析师 skill pack（src/graphrag/agq/skills/financial_analyst.md）
+
+- 管道级 skill（非 CLI skill）：constructor 加载后注入 Ind prompt；
+- 内容：6→7 条机制链模板（M1 监管→流动性→出售 / M2 宏观→分部 / M3 对冲
+  抵销 / M4 高管职责（interpretive 封顶）/ M5 收购→减值 / M6 监管→和解→
+  资本动作 / M7 会计准则框架→分类计量——后者覆盖"segment reporting
+  structure explains..."这类分类机制题， strongest claim = "framework
+  assigns X to category Y"）；财报语言 phrasebook（抽象话题→披露用语，
+  如 'credit rating agency requirements'→'rating agency'/'downgrade'/
+  'collateral posting'）；构造准则（每跳独立候选、方向只在 p₀）；
+- 泛化性实证（555 题扫描）：通道分布 M4 38% / M1|M6 31% / M2|M5|M7 31%，
+  模板按 pattern 族推导而非单题；终点指标词由 glossary 逐字注入通道
+  负责（全覆盖），phrasebook 只管驱动侧话题词。
+
+### AIG 题验证（ask_skill_aig）与边界确认
+
+- phrasebook 生效：话题谓词变为 'rating agency requirements' + t1.target
+  ≈'pre-tax loss' + t1.chunk_text≈'Validus'（此前是一整句抽象短语）；
+- 仍 unknown，但根因迁移：图结构里 AIG subject_to 的 18k 条边没有评级
+  节点，机制（downgrade→collateral→liquidity→sale）在叙述 chunk 里，
+  不在图边上——两边路径 motif 是这类题的错载体；指向下一步：单边
+  chunk_text motif / chunk 级 link 基元（双侧锚定 + 选边不写生边）。
+
+### 附：外部知识库盘点（全量图重建后）
+
+| 构件 | 来源/覆盖 | 状态 |
+|---|---|---|
+| kg_graph_csr.pkl | 17.5M 三元组全量（08-17 重建） | ✓ |
+| bge-m3-chunks-1024 | 1,384,513 chunks 全量 | ✓ |
+| metrics.parquet | 从全量 chunks 构建（15.8M 行） | ✓ |
+| glossary.json | 继承 metrics | ✓ |
+| action_events.parquet | 全量 KG 扫描（348k 事件） | ✓ |
+| metric_formulas.json / skill pack | 手工+规则 | ✓ |
+| graph_meta.json | parquet 统计全量；但顶点/边数读旧的
+  MatrixGraph 导出（52,677/80,240，采样时代） | 已修复 |
+
+收尾：export_to_matrixgraph.py 用新 pickle 重导出（2,477,375 顶点 /
+12,383,286 边槽），build_graph_meta.py 重跑——前端图谱概览与新全量图
+一致（2.48M 顶点 / 6.19M 边 / 17.5M 三元组）。
+
+## 2026-08-18（十四）：话题谓词下推（修匹配域稀释）
+
+### 缺陷来历
+
+先任意截断（limit=2000 硬编码）后话题打标——cap 设计于骨架期，当时模式
+钉死关系（退化/循环形态），结构匹配天然又少又对口，顺序缺陷潜伏；
+方向词归位后模式变松 100 倍（AIG 18,078 条路径），缺陷暴露：
+"premise evidence not found" 实际是"只在任意 11% 切片找过"，无信息量。
+
+### 实现
+
+- verifier._pushdown_preds：挑出可下推谓词（sim_const on
+  chunk_text/target/entity + eq_const on year/ticker）；
+- _passes_pushdown：召回优先——内容词带词边界命中即过，词形变体容忍
+  单复数（rating→ratings，agency→agencies；词边界防 'rating'⊂'operating'
+  误命中，实测宽松子串版 465 条里全是此类噪声）；eq_const 行值缺失放行；
+- 接入 match_motif（按 t{i} 给每边配谓词）/ _edge_records / match_instances；
+  cap 只数话题相关子集；匹配统计 stats={structural, topic_pass} 随返回值
+  传出，零匹配理由二分：结构零匹配（绑定/抽取问题）vs 话题零匹配
+  （机制不在图边上，该换 chunk 载体——revision 反馈据此选路）。
+
+### 直接验证（无 LLM 探针）
+
+- AIG subject_to→req→FIN_METRIC：结构 4,021 条边；只滤评级词 → 2,231
+  条路径（评级/资本要求类节点真实存在）；加 t1 的 pre-tax loss+Validus
+  → 0 条完整路径——hop2 在图里不存在，"机制不在图边"被全量扫描证实；
+- 中间版（宽松子串）曾出现 id=5 supported（conf=1.0, support=0.051）：
+  暴露两个既有弱点——长 chunk 双向方向 cue 回退 + correlate 无 support
+  下限（已记 backlog）；Syn 渲染层未采用该规则（回答仍诚实）。
+
+## 2026-08-18（十五）：meta graph 路由——motif 生成从自由猜测到受约束选择
+
+### 动因
+
+全量图 247 万节点/619 万边，但有效 schema 极小：30,535 个关系名里
+top-100 覆盖 95.3%（26,222 个 ≤10 次，长尾是抽取噪声，如
+"assistant_treasurer" 这种名词短语误填关系槽）；主语侧类型 293 个
+（target_type 9,551 个未归一，不能当类型系统用）。Ind 此前只拿全局
+top-15 motif 榜，和问题无关，照样生成类型层面就不可实例化的模式，
+烧两轮 Ind→Ver 扫上万条边才知道"结构零匹配"。
+
+### 实现（三处）
+
+- `build_graph_meta.py`：新增全量 motif 计数索引 `outputs/graph_schema.json`
+  （(entity_type, relationship, target_type, count)，count>=2 截单行噪声，
+  实测 59,805 个组合）；graph_meta.json 保持 top-200 给前端，两文件分离。
+- `GraphMeta.type_path_menu(src_type, dst_type)`（kg/schema.py）：meta graph
+  路由器。锚定类型对之间输出三段菜单——1-hop 真实关系及全图计数、
+  2-hop 真实链（中间类型限主语侧 top-30 粗粒度白名单，按瓶颈计数排序）、
+  DEAD ENDS（src 有边连入但该中间类型没有任何指向 dst_type 的出边，
+  显式警告不要走）。全量索引缺失时退化 top-200 并标注 PARTIAL。
+- controller._run_ind_loop 推断锚定类型（有 ticker → src=ORG；目标文本
+  命中指标词正则 _METRIC_WORD_RE → dst=FIN_METRIC），菜单经
+  constructor.construct(schema_menu=) 注入 CONSTRUCT_PROMPT。
+
+### 实证（路由器的两个直接发现）
+
+- top-200 视角曾误判 "REGULATORY_REQUIREMENT 出边为空"；全量索引显示
+  REQ→FIN_METRIC 存在但稀有（negatively_impacts x2.7k）——类型层不是
+  死胡同，AIG 实例级 join=0 是 AIG 自己的问题。菜单如实呈现排序
+  （SEGMENT 链 10 万级在前，REQ 链 2.7k 在后），不越权判死。
+- 死胡同检测实测有效：ORG→RISK_FACTOR 菜单正确标出 PROPERTY 是死胡同
+  （inbound x4k，outbound 0）。
+
+### 顺手修：UNKNOWN 理由三阶段（verifier._verify_graph）
+
+原实现 structural>0 时一律写 "0 pass topic predicates"，与
+topic_pass=81 的实测自相矛盾。现在三分：结构零（换绑定）/ 话题下推零
+（机制不在图边，换话题词或 chunk 载体）/ 话题边在但 join 零（链断在
+后段，中间节点无出边到目标——换路径）。第三种是 meta graph 死胡同
+的实例级印证，revision 反馈应据此选路。
+
+## 2026-08-18（十六）：目标-指标一致性守卫（治"答非所问"）
+
+### 缺陷
+
+numeric_lookup/comparison 目标的 metric_keywords 由 Plan LLM 提议，
+对抽象目标现象（"financial outcomes from asset sales"）会提议零词面
+重合的指标（"net investment income"）——数值核查 strong=True 判
+SUPPORTED，数字是真的但答非所问，子目标栏位被错数占据。既有的
+证据语境守卫（_evidence_context_check）拦不住：它是子串匹配，
+语境词 "asset" 被证据句里的 "assets" 放行。
+
+### 实现（verifier._verify_metric 入口，查表前拒绑）
+
+- `_metric_goal_consistent`：metric_keywords（含 ratio 模式的
+  keywords_b，并集从严拒判方向放松）的内容词与 premise 目标现象
+  内容词做重合——精确 / 单复数变体（_word_variants）/ ≥5 字符词干
+  （_stem_overlap：profit↔profitability、sale↔sales、invest↔investment）。
+  零重合 → UNKNOWN，reason="metric-goal mismatch: ... ungrounded
+  binding, refusing to answer a different question"。
+- 有 anchor_values（问题自带金额锚点）时放行：值锚定反查路径
+  （_value_anchored_lookup）自带前提词重合挑选，不重复设卡。
+- 错杀方向是 UNKNOWN，符合"宁可 UNKNOWN 也不错数"；抽象目标合法
+  绑定（"profitability"→"operating profit"）由词干重合兜底。
+
+### 单测
+
+9/9：AIG 错绑（拒）、pre-tax loss 正常绑定（过）、Cisco APJC（过）、
+profitability 词干（过）、ratio 主词（过）、零重合 capex（拒）等。
+
+## 2026-08-18（十七）：C 通道——数值目标的 chunk 金额回退（narrative amount）
+
+### 缺陷来历
+
+数值目标只走指标表（metrics.parquet），但指标表只绑了表格行；
+金牌数值可能只在叙述句里（AIG 题金牌 $78M："resulting in a
+pre-tax loss of $78 million" 在 2023 10-K page_137 的 Basis of
+Presentation 叙述段），指标表 21 簇消歧判 none → UNKNOWN。
+
+### 实现（三段）
+
+- `ChunkRetriever.lexical_scan(group_sets, tickers, years, limit)`
+  （retrieval/chunk_retriever.py）：词法锁定通道。向量 top-k 会被
+  chunk 内其他内容稀释（实测金牌 chunk 排在 top-10 之外），但
+  数值/专名的词面锚点极强——按短语组 AND 全量扫该公司 chunk
+  （组内 OR 变体），降级阶梯：指标短语∧话题词 → 指标短语 →
+  目标内容词全合取；年份软偏好排序。复用已在内存的
+  chunk_texts + vector_index.metadata，零额外加载。
+- `AGQController._verify_narrative_amount`：指标表核查落空
+  （含 metric-goal 守卫拒绑）且为单年 numeric_lookup 时触发。
+  候选 = 词法锁定 chunk + Ret 向量事实；预筛（目标内容词 ≥2
+  命中，召回优先）；每个 chunk 取话题词密度最高的金额窗口
+  （±260 字符）；`_extract_amounts` 抽金额（$78 million /
+  $2.7 billion / $(1.2) billion 括号负数 / 78 million 裸式）；
+  LLM 仲裁（开思考）唯一答案，**金额必须真抽自该窗口**（防
+  LLM 编数），否则 UNKNOWN。
+- 判定档位：单见证叙述来源 confidence=0.8（< 重复证据 1.0），
+  evidence.computed = {kind: narrative_lookup, discovery:
+  chunk_fallback, value, ...}；synthesizer._format_computed 加
+  narrative_lookup 分支（标注 [narrative disclosure]）。
+
+### 实证（AIG 题端到端）
+
+词法锁定 17 chunk、金牌 chunk 第一名（年份软偏好生效）；
+LLM 仲裁选中 $78,000,000（金牌值）；最终答案正确给出
+"The net pre-tax loss from the Validus Re sale was $78 million"
+并引文（AIG_10k_2023.pdf#ppage_137）。机制子问题保持诚实
+UNKNOWN（机制只在叙述、不在图边，B 通道——chunk 载体候选——
+仍待做）。
+
+## 2026-08-18（十八）：per-hop 死因 + 候选去重 + B 通道（chunk 载体机制核验）
+
+### 拓扑对账（用户驱动的问题发现）
+
+把 AIG 题 9 条规则的 pattern 逐条对到 meta graph：全部合法（链式
+ORG-subject_to->REQ->FIN_METRIC 类型层存在 2.7k；实例层 AIG 有 24 个
+评级节点、1,898 条出边、1,541 指向 FIN_METRIC）——不是凭空捏造。
+真正的死因：**Y 现象"Validus 出售税前损失"在图里根本不是节点**
+（554 个第二跳目标无一含 validus/pre-tax；出边 chunk 0 条提 Validus；
+图里的 'pre-tax loss' 节点是 corporate overhead 张冠李戴）。图拓扑
+写得再好也匹配不到不存在的节点 → 机制类知识的唯一载体是叙述 chunk。
+
+### 四处修复
+
+1. **per-hop stats（verifier.match_motif）**：每跳独立计
+   structural/topic_pass，UNKNOWN 理由精确定位——"hop1 has 2551
+   out-edges but none on the target topic (the specific target node may
+   not exist in the KG)"取代错误的"中间节点无出边"。四种死法分得很
+   清：绑定零 / hop0 话题零 / hopN 话题零（目标无节点）/ 中间跳结构零
+   （schema 死胡同）。
+2. **候选指纹跨轮去重（controller._cand_fingerprint）**：算子+模式+
+   谓词+数值入参为指纹，已验证候选不再重复烧 LLM 消歧（实测 [1]≡[4]
+   完全重复）。
+3. **B 通道（controller._verify_narrative_mechanism）**：
+   association/general 图候选全落空后，在叙述 chunk 找 X→Y 机制陈述
+   ——_split_x_y 拆驱动/现象，lexical_scan 锁定共现 chunk，内容词
+   覆盖度排序 top-8，LLM 机制判定（泛指风险段共现不算机制）。
+   文本判定 confidence 封顶 0.5（associative/interpretive）。
+   AIG 题实证：34 候选 8  passages，LLM 判"无机制陈述"——诚实否定，
+   比纯 UNKNOWN 多一层"叙述层也没有"的信息。
+4. **chunk_id 去重 bug（数据质量地雷）**：该索引 chunk_id 非唯一
+   （同 page 重复、跨 chunk 撞值），按它去重会把一个文件的 chunk 全
+   误判为重复——B 通道 pool=0 的直接原因，C 通道此前只是侥幸（金牌
+   chunk 恰好第一个）。改用 chunk_row（全局行号），__call__/lexical_scan
+   返回值补带 chunk_row。
+5. 顺手：report._confidence_level 把 narrative_lookup/narrative_mechanism
+   从 reproducible 降为 associative（单见证文本来源不得标可复现）。
+
+### 最终状态（AIG 题）
+
+$78M verified（C 通道，引文 page_137）；出售事实 verified；机制子问题
+三层全否定（图边无节点 / 指标表无行 / 叙述无显式陈述）——与数据
+现实一致。已知残留：ANSWER 头部置信度聚合仍可能把单条 reproducible
+顶到头部（Syn 措辞层，backlog）；support 正下限、方向 cue 窗口化、
+point-event 禁 compare、菜单稀有度标注仍在 backlog。
+
+## 2026-08-18（十九）：实例接地层——话题→真实节点名（NL→motif 翻译的缺口）
+
+### 问题定位（用户指出）
+
+Ind 的三层约束（relation_hints 词表 / motif 榜 / schema 类型路径菜单）
+全在词表/类型层，**不管实例存在性**。LLM 不知道话题对应的节点名
+是什么、是否存在，于是编出"类型合法、实例为空"的 motif
+（'credit rating agency requirements' / 'net pre-tax loss' 都是编造名），
+烧两轮 Ind→Ver 扫上万条边才买到"这个点不存在"。
+
+### 实现（controller._topic_grounding + CONSTRUCT_PROMPT GROUNDING 段）
+
+- 拆 X/Y（_split_x_y）+ target 三个话题，词法过滤锚实体邻居节点名
+  （词边界+单复数变体），按命中词数排序，每话题 top-6 真实节点名
+  带 via 关系注入 prompt；无节点话题显式标注"只能走 chunk_text 载体"；
+  两话题无共同节点时警告"禁止合并成编造的节点名"。
+- 头部指令：话题有直连节点时**优先单边 chunk 载体候选**（t.target ≈
+  真实节点名 + chunk_text 话题谓词），无直连节点才用 2-hop 链。
+
+### 实证与一次自我修正
+
+- 接地输出立竿见影：target 话题挖出真实节点 'pre-tax loss on sale'
+  [via recognizes(out)]——**其 chunk 同时含 Validus 与 $78M 句**
+  （2024 10-K page_101 回溯披露）。修正我此前的结论：图不是完全
+  没有这个知识，而是藏在泛名节点+次年 filing 的边属性里，没有接地
+  层根本找不到。"Y 无节点"应精确为"无 2023 年、带 Validus 限定名的
+  节点"。
+- 回归：候选全部引用真实节点名（'rating agency requirement'、
+  'pre-tax loss on sale'、'asset sale proceeds'）；指纹去重可见
+  （重复候选保持 proposed 不再验证）；per-hop 死因准确。LLM 仍偏好
+  链式形态（skill 模板粘滞），单边载体建议未被采纳——但本题机制
+  链接三层数据（边/指标/叙述）确实都没有，结局不变：$78M verified，
+  机制诚实 UNKNOWN。
+- 仍待拍板：builder 多关系投影修复（230 万条去重关系边，含
+  (aig)-[sell]->(validus re)）。
+
+## 2026-08-18（二十）：多关系保全（修 CSR 投影丢边）+ correlate support 正下限
+
+### 缺陷（用户质问"图数据库里为什么没这个知识"触发）
+
+两层分解（probe 实证）：
+1. 上游抽取缺口：金牌句 "pre-tax loss of $78 million" 从未被抽成三元组
+   （上游从同 chunk 抽了 sell 事件边但没抽数值结论）——非构图问题，
+   B/C 通道兜底；
+2. **我们的构图损失**：CSR 拓扑投影"同 (entity,target) 只留首条关系"，
+   实测 20.6% 节点对是多关系的，全图 2,298,881 条去重关系边被丢
+   （最多一对 40 个关系）；(aig)-[sell]->(validus re) [2023] 即受害者
+   （首条是 2024 的 involved_in）。拓扑匹配找不到 sell，边属性的
+   chunk 也不是出售叙述。
+
+### 实现（拓扑不动，属性保全）
+
+- converter.build_edge_attributes：先按 (对,关系) 去重（8,490,524 条），
+  每对首条仍为主列（与原行为逐字节一致），其余每个关系的首条记录
+  按对齐 alt_* 列表列存（alt_relations/alt_chunk_texts/alt_years/
+  alt_source_files/alt_page_ids，StringList/IntList，MatrixGraph
+  Attributes 兼容格式）。
+- csr_backend：get_neighbors 按关系逐条展开（aig 邻居元组 24,421 →
+  36,549）；get_edge_metadata(entity, target, relation=None) 按关系
+  返回该关系自己的 chunk/year/出处，关系不存在返回 None（诚实缺失）；
+  base/store 接口加 relation 可选参，向后兼容。
+- verifier 三处取边元数据改为 relation=rel（证据归属到匹配的那条
+  关系，不再是首条的 chunk）。
+- 重建：finalize 173s，pickle 2.72GB→3.0GB（pickle 对重复字符串
+  记忆化去重）。旧图备份 outputs/kg_graph_csr_singlerel.pkl.bak。
+
+### 验证
+
+(aig, validus re) 复活 ['involved_in', 'sell', 'has_stake_in'] 三元组，
+sell 记录带 2023 自己的 chunk（page_67）；不存在的关系返回 None。
+端到端回归零异常，$78M 稳定命中。
+
+### 顺手：correlate support 正下限 0.05（operators.holds 默认值）
+
+无下限时 5% 支持率也 holds（实测假阳）。注意边界：本轮回归出现
+support=0.235/confidence=0.667 的 SUPPORTED 规则，但 Syn 判其证据
+是泛指风险段——**词法打标虚高类假阳阈值挡不住**，需要证据语义审计
+（supported 规则的 top 证据由 LLM 复核是否真表达了规则断言），
+记入 backlog。
+
+## 2026-08-18（廿一）：无节点路由规则（grounding fail-fast）
+
+### 实现
+
+_topic_grounding 返回值改为 (prompt_text, empty_labels)；_run_goal 的
+association/general 分支在图 Ind 之前检查：X/driver 或 Y/phenomenon
+话题在锚实体邻边零节点命中 → 图模式注定实例为空，跳过 Ind→Ver 直接
+进 chunk 载体（B 通道），gtrace 留 note。把"两轮扫描上万条边才发现
+没有"变成"一次查表就知道没有"。_run_ind_loop 加 grounding_text 参数
+（调用方已算则透传，避免重复扫描锚邻居）。
+
+### 验证
+
+- 单测：AIG 题 empty=[]（图 Ind 照常）；无节点话题题 empty=['X/driver']
+  （路由触发）。
+- 回归（AIG 题）零异常。本轮两个守卫实弹命中：
+  ① metric-goal 一致性守卫拦下 'net investment income' 错绑
+  （"refusing to answer a different question"），叙述兜底也正确拒答
+  该模糊目标；② $78M 命中的引文收敛到 2024 filing page_101 的
+  recognizes 边 chunk——正是实例接地挖出的那条边。
+- 已知残留：support=0.235/confidence=0.667 的规则仍 SUPPORTED
+  （0.05 下限挡不住打标虚高），Syn 文本层压制正确；证据语义审计
+  是唯一剩下的错数口子（backlog 首位）。
+
+## 2026-08-19（廿二）：证据锚定窗口 + 置信度总分封顶 + B2 跨 chunk 推断桥
+
+### 根因（AIG 评级/Validus 题对照 gold 复盘）
+
+gold 的两块证据其实都在台面上，输在两个实现缺陷 + 一个能力缺口：
+
+1. **证据头截断遮蔽**：page_150 chunk 全长 2756 字符，"ratings triggers"
+   在偏移 1063、"post collateral" 在 1351；而存在性核验 prompt 渲染 300
+   字符、存证 400、Syn 引文 200——没有任何下游消费者看到抵押品条款。
+   核验 LLM 靠评级刻度表头部歪打正着判 confirmed，Syn 看着同一头部写
+   "没有约束性要求"，答案与自身证据矛盾。
+2. **置信度总分与逐条矛盾**：report._confidence_level 有 chunk_fallback
+   封顶，synthesizer._confidence_of 没有（op=compare → reproducible），
+   $78M 逐条 associative 而头部报 reproducible。
+3. **机制题结构缺口**：gold 的机制 = Chunk1（评级触发→抵押品→流动性）
+   + Chunk2（出售亏 $78M）+ 分析师推断桥（filing 从不直说机制）。
+   B 通道只认单 chunk 显式机制陈述，判"无机制"技术上正确但答不出整题。
+
+### 实现
+
+- **A 证据锚定窗口**：`controller._anchor_window(text, words, width, lead)`
+  ——锚词覆盖最多的窗口居中（平局取靠前），对齐词边界，无命中退回头
+  截断；命中点距窗左缘 ≤lead，下游再截到 200 字关键词仍在窗内。
+  落点：`_verify_existence`（核验渲染 340 / 存证 520，断言内容词为锚）、
+  B 通道候选渲染（x+y 词为锚，600）。
+- **B 总分封顶**：synthesizer._confidence_of 补 discovery=chunk_fallback /
+  kind∈(narrative_mechanism, narrative_bridge) → ASSOCIATIVE，与 report 同
+  规则。report._compact_computed keep 增加 x/y/bridge/carrier。
+- **B2 跨 chunk 推断桥**（`_verify_narrative_bridge`，B 通道落空后触发）：
+  X/Y 双侧各自词法锁定（lexical_scan 40 + Ret 池，侧词覆盖度取 top-3，
+  锚定窗口渲染）→ LLM 判 bridgeable（必须两侧都用上、显式推断措辞、
+  可拒搭）→ SUPPORTED 但 confidence 0.4（< B 通道 0.5），computed
+  kind=narrative_bridge 带 bridge 原文；任一环节不确定都 UNKNOWN。
+
+### 验证
+
+- 单测：锚定窗口对真实 page_150 chunk 正中抵押品条款；无命中回头部；
+  置信度封顶四例；B2 三路径（bridgeable→supported/0.4/双证据实例，
+  拒搭→unknown，一侧无证据→unknown）。
+- AIG 回归零异常：头部置信度降至 associative（B 生效）；$78M 稳定命中。
+
+### 本轮新暴露（backlog 升最高优先级）
+
+回归中 Ind 采样出新目标措辞 'asset sale proceeds'，两条 correlate 规则
+（support 0.20/0.077，confidence 1.0，matched 仅 20/13）被打标虚高顶过
+0.05 下限判 SUPPORTED，而引证是 dividends/climate 无关段——**词法打标
+假阳实弹**。Syn 文本层这次压制成功（明说"具体影响未被证实"），但
+RULES 列表已带假 supported，且它抢占 v 使 B/B2 未在端到端触发。
+→ 证据语义审计（supported 规则的 top 证据 LLM 复核是否真表达断言，
+判否降 UNKNOWN）从 backlog 升为下一刀的唯一候选。
+
+## 2026-08-19（廿三）：证据语义审计（第三道关）+ 日志/报告编号重组
+
+### 证据语义审计（backlog 首位，假阳实弹后落地）
+
+- 动因：AIG 回归中两条 correlate 规则（support 0.20/0.077、confidence 1.0、
+  matched 仅 20/13）被词法打标虚高顶过 0.05 下限判 SUPPORTED，引证却是
+  分红/气候无关段——打标只数词不读意。Syn 文本层虽压制，RULES 层已带假。
+- 实现：verifier._audit_expressed——_verify_graph 判 SUPPORTED 后，
+  top-3 证据（_anchor_window 摘录）+ 规则断言给 LLM 复核"是否真表达了
+  该断言"，明确判否降 UNKNOWN 并写死因；无文本实例/LLM 不可用/审计故障
+  不拦截（复核岗不在岗不误杀）。_anchor_window 从 controller 挪到
+  verifier 共用（controller 改导入）。
+- 回归实弹：support=0.235 与 0.20/0.077 的假规则全部被斩，死因写明
+  （"generic risk-factor boilerplate…"）；G3 图通道清空 → B → B2 端到端
+  依次触发，B2 双侧各锁 3 chunk 后 LLM 诚实拒搭（bridge→unknown）；
+  结论 4→2（$78M + sold Validus），零异常。
+
+### 日志/报告编号重组（前端衔接）
+
+- 设计依据：OpenTelemetry GenAI span 模型——稳定 id + 类型 + 状态 +
+  父链是 UI 可渲染的前提；此前 console/报告/trace 三套编号互不对应，
+  目标并行时（goal_workers=4）日志行无法归因。
+- 编号契约：子目标 G#=plan 目标序（controller 写 gtrace["gid"]，并行
+  完成序不影响编号）；规则 G#.R#=目标内执行序（Ind 轮次在前、兜底在后
+  ——修正了原先把兜底排在轮次前的错序）。console、报告、trace 同号。
+- console：controller 经 thread-local 前缀（[G3] [Ret]/[B]/[B2]/verdict
+  行），verifier 经 prim.gid（_vlog 统一入口，热路径 6 处先换）。
+- 报告：新增 GOALS 执行总览段（✓/✗/○ + 一句话 verdict）；RULES 按目标
+  分组（组头 n/m supported）；reasoning_chain 的 Int/Plan 大 JSON 块压成
+  一行摘要；report.goals[] 新字段供前端直接渲染总览（免走 rounds 推导）；
+  trace goals 带 gid。
+- 前端：chain.js capLevelOf 补 narrative_lookup(chunk_fallback)/
+  narrative_mechanism/narrative_bridge → associative 与 fact_lookup →
+  reproducible，与 report._confidence_level 恢复同映射。
+- 验证：静态渲染（旧 trace 无 gid 时回退枚举序）+ AIG 端到端回归零异常，
+  console 每行可归因，报告分组成形，106s。
+
+### 顺手：日志/报告输出全英文
+
+console print（Plan 拆分/依赖波次/Wave 注入/Grounding fail-fast）与
+primitive.gar_str 的 ψ 头注记（"满足 X 的赋值本身"→"the assignment
+satisfying X itself"）统一英文；代码注释维持中文不变。
+
+## 2026-08-19（廿四）：规则拓扑约束（edgelist）进报告
+
+### 需求
+
+RULES 段此前只有谓词/依赖关系，没有 motif 的图拓扑表述；前端需要把每条
+规则的图模式画成小子图。
+
+### 实现（report.py `_topology(c)`，纯报告层派生）
+
+- 数据来源：graph_pattern.edges（可执行形态，第 i 条边 ↔ 元组变量 t{i}）
+  + x/y 谓词（语义约束挂载）。
+- 节点：const（绑死实体，如 aig）/ var（自由变量，如 req、metric），挂
+  topic（t{i}.target ≈ 话题词）与 type（dst_type=FIN_METRIC 等）。
+- 边：`<src, dst> [relationship]`；y_predicate 的关系名是**待检验假设**
+  （hypothesis=true，前端画虚线）；chunk_text ≈ 约束挂到边（chunk_topic）。
+- 形态边界：纯 source 绑定（chunk 载体）→ 单点无边；metric/叙述通道无
+  图模式 → topology=null。
+- 输出：report.rules[i].topology={nodes, edges}（JSON 供前端）+ RULES 段
+  逐边文本渲染（替代原 pattern JSON 行）。
+
+### 渲染实样
+
+```
+op=correlate
+topology: 2 edge(s)
+  <aig, req> [subject_to]   req: ≈ 'rating agency requirement'
+  <req, metric> [negatively_impacts (hypothesis)]   metric: type=FIN_METRIC, ≈ 'pre-tax loss on sale'
+```
+
+## 2026-08-19（廿五）：ψ 求值查询的形式合法化（X 永远不是问句原文）
+
+### 问题
+
+检索/叙述通道的 ψ 基元（无 p₀ 的求值查询）生成时 x_predicates 为空，
+premise_fol() 退化为整段问题原文塞进 X——按 Fan et al.（PVLDB 2020
+§2 / PVLDB 2024 §2），GAR 的 X 只能是 Q[x̄] 上五种 literal 的合取
+（attribute / edge / ML / variable / constant），自然语言问句不是
+合法 literal。实弹：MetLife 净效应题的 ψ = Q[t](What was the net
+effect of ...)——X 槽位就是问句照抄。
+
+### 修复
+
+- **形式层 helper（primitive.py）**：declarative_core（剥疑问框架
+  whether/wh-+助动词、关系从句尾巴 ", which were reported..."、来源
+  限定语）+ claim_x_predicates（ticker eq_const + year eq_const
+  [恰好一个年份才绑，跨年叙述绑两个是形式矛盾] + chunk_text ≈ 话题
+  sim_const 的合取）。PROVENANCE_RE 从 constructor 上移至此（唯一
+  事实源，constructor 改别名导入）。
+- **四个 ψ 构造点接线（controller.py）**：
+  _verify_existence（加 tickers 参数；优先 _split_x_y 拆 driver/
+  phenomenon 双话题，拆不出用断言核心）、_verify_narrative_amount
+  （复用 _metric_x_predicates/_metric_variables，与指标查询同形）、
+  _verify_narrative_mechanism（ticker/year + X/Y 话题谓词）、
+  _verify_narrative_bridge（双变量 t0/t1：t0.chunk_text ≈ x ∧
+  t1.chunk_text ≈ y ∧ t0.ticker = t1.ticker 连接谓词）。
+  谓词只参与展示/审计/接地——verifier 读 x_predicates 的路径全在
+  _verify_graph（只服务 correlate），叙述/检索通道判定语义不变。
+- **规则形式权威 skill（skills/gar_form.md）**：literal 五种形态、
+  φ/ψ 两形、X 合法性清单（最小分解/断言式/方向只在 p₀/反循环）、
+  MetLife 反例对照、JSON 编码。CONSTRUCT_PROMPT 的 FORMAL MODEL +
+  HARD CONSTRAINTS 内联段删除，改 {form_skill} 注入（单一事实源）。
+- **报告形态标注（report.py）**：rules[i].form = "rule"（φ，有 p₀）
+  / "evaluation"（ψ）；reasoning_chain 候选摘要同字段；RULES 段
+  头部显式标注 · rule / · evaluation。前端契约：按 form 分槽渲染，
+  ψ 的 X 槽位读 premise_fol（现在恒为谓词合取）。
+
+### 修复后形态（MetLife 实题）
+
+```
+ψ = Q[t](t.ticker = 'MET' ∧ t.year = 2021
+         ∧ t.chunk_text ≈ 'interest rate derivative hedging activities'
+         ∧ t.chunk_text ≈ 'the Corporate & Other segment''s 2021
+           policyholder benefits and claims and interest credited to
+           policyholder account balances') → answer = h(x̄)
+```
+
+B2 桥（双 chunk 求值）：
+
+```
+ψ = Q[t0, t1](t0.chunk_text ≈ 'rating agency'
+              ∧ t1.chunk_text ≈ 'asset sales'
+              ∧ t0.ticker = t1.ticker) → answer = h(x̄)
+```
+
+### 回归（AIG 题端到端）
+
+14 条规则全部带谓词形态 X（ψ 9 条：retrieve×3 / compare×2 /
+narrative×2 / fact 等，φ 5 条 correlate 不变）；B2 双变量 + 连接谓词
+成形；答案 $78M 与 associative 封顶不变，零异常。G1 锚点本次判
+unknown（retrieved evidence does not directly confirm）——LLM 存在性
+判断的运行间波动，与本次改动无关（改动不碰送给 LLM 的证据渲染）。
+
+## 2026-08-19（廿六）：规则资产库——验证过的 GAR 是企业数字 AI 资产
+
+### 动机
+
+规则此前是一次性的：Ind 现猜、Ver 现验、Syn 用完即弃——验证成本
+反复烧、已确证的知识不沉淀、同一死胡同反复走。Fan et al. 的 GAR
+框架里规则本就是"挖掘出来、存下来、反复用"的资产；RulePrimitive
+的 μ = ⟨g, ϕ, Ω, ν, Π, s⟩（含证据轨迹 Π 与适用范围 Ω）天然是
+可序列化的资产单元。缺的是库和回路，本轮补上（第一刀）。
+
+### 实现
+
+- **rulestore.py（新）**：RuleStore——资产 = 极性（positive/
+  negative）+ 形式指纹（fingerprint_of，与 controller
+  ._cand_fingerprint 同构，单测对齐）；JSONL 持久化（临时文件 +
+  os.replace 原子写）；同指纹合并：n_verified 按**不同问题**累计
+  （资产成色，同问题重跑不涨），sources/goal_examples 留痕（cap 10），
+  证据择优替换；kg_version 图构建戳（graph_path mtime）——KG 重建
+  后旧资产保留但不活动。
+- **入库（controller._store_assets，Syn 前）**：正资产 = SUPPORTED；
+  负资产 = 结构性死因（no instances / premise evidence not found /
+  topic pushdown 全灭 / hop1 断链——可复现）；LLM 判定类死因有方差
+  不入库。同指纹正负不混记（键 = 极性:指纹），翻转时正资产优先。
+- **回路（_run_ind_loop）**：构造前 query_positive（ticker×2 +
+  话题词重合打分，top-5）注入 Ind prompt（GROUND TRUTH 段，不得
+  重复假设同模式，要在此之上扩展）；候选核查前按 dead_fingerprints
+  剔除死路（console: [skip] dead-end motif (verified absent in
+  prior runs)）。Constructor.construct 加 verified_rules 参数 +
+  CONSTRUCT_PROMPT 加 {rules_section}。
+- **ask.py**：默认开（outputs/rule_store/rules.jsonl），--no-rule-store
+  关；kg_version = graph_path 的 mtime 戳。报告 report.rule_store
+  统计 + RULE STORE 渲染行（reused/dead_skipped/stored/total）。
+- **并发**：_run_ind_loop 在 goal 线程内只读查询；统计经 _rs_lock；
+  入库在主线程 join 后。
+
+### 两遍同题回归（AIG 题）
+
+- 第一遍（空库）：4 资产入库（2 正：$78M 数值 ψ、Validus 售出 ψ；
+  2 负：subject_to rating-agency motif 前提不在匹配域）。
+- 第二遍：2 条正资产注入 G3 的 Ind 先验；2 合并（同题重验，成色
+  不变——设计如此）；7 新（注入先验改变了 Ind prompt → 新措辞
+  候选，含一条 B2 桥正资产 associative 封顶）。两遍答案 $78M /
+  associative 不变，零异常。
+- 已知边界：指纹是精确匹配，LLM 换措辞即新指纹——死路剔除对
+  "原样重提"有效，对改写无效（第二遍 dead_skipped=0）。模糊指纹/
+  谓词归一化是下一步候选。
+
+## 2026-08-24（廿七）：方向词绑架修复 + 一例 benchmark gold 翻案
+
+### Bug：题干的预设方向词覆盖计算符号
+
+实弹（benchmark qid 1，"dollar increase in Cisco APJC revenue"）：
+compare 算出 diff=-701M（-8.33%），最终结论却复述题干的
+"increase"。根因：computed 载荷只有 diff 数值、无机器可读方向字段；
+Syn prompt 的渲染（diff=-701,000,000）与子目标文本（"dollar
+increase ..."）并列，LLM 跟题干走。
+
+### 修复（三层）
+
+- 源头：metrics/store.py compare_years 加 direction 字段
+  （increase/decrease/flat，diff 符号唯一决定）。
+- 渲染：synthesizer._format_computed 显式方向 +
+  带符号百分比（`diff=-701,000,000 (DECREASE, -8.31%)`；
+  旧载荷无 direction 时回退 diff 符号）。
+- prompt：SYN_PROMPT 硬规则——方向只由 diff 符号决定；与题干
+  预设冲突时显式纠正（"contradicts the question's framing"）。
+- 前端契约：report.rules[i].computed.direction 自动透出
+  （_compact_computed 白名单原有该键）。
+
+### 翻案：gold answer 自己错了
+
+深挖数值来源（chunk 原文，CSCO_10k_2024.pdf）：page_39 收入表
+APJC Revenue FY2024=7,716 / FY2023=8,417，filing 自述 variance
+$(701)M (8)%；gold 的 "5,382 → 8,208 (+2,826M)" 出自 page_76 的
+**商誉滚动表**（Splunk 收购推升 APJC goodwill），不是收入。
+系统的数值（7.72B/8.42B/-701M）本就正确——方向修复后结论与
+filing 一致、与 gold 相反。benchmark 打分时此类 gold 错误需单独
+标记（系统被冤枉）。
+
+### e2e 验证（qid 1）
+
+答案首段："APJC revenue **decreased** from $8.417B (FY2023) to
+$7.716B (FY2024) — a decline of $701M (–8.33%)"，并显式指出
+"contradicts the question's framing"；G3.R1 computed 带
+direction='decrease'，strong=True，confidence=reproducible，零异常。
+
+## 2026-09-01（廿八）：链式行走（深挖轮）+ 反馈带数据
+
+### 需求
+
+用户确认的深挖设计：规则匹配本就是锚点起界（match_motif 从
+graph_pattern.src 走 CSR 邻边，从不全图扫）；新增的是"挖到新事实
+→ 新锚点 → 继续深挖"的多轮 Ind↔Ver 回路。
+
+### 实现（controller._run_ind_loop 轮间状态）
+
+- **反馈带数据**（_feedback_entry）：核查失败的候选回填 feedback 时
+  附真实匹配样本（evidence.support_instances 的 top-2 锚窗摘录 +
+  出处）——Ind 看着数据改 motif，不再对着死因文本瞎换词。
+  CONSTRUCT_PROMPT 的 feedback_section 同步提示 samples 是真实
+  匹配实例。
+- **链式行走**：死因 "premise evidenced but its link to target not
+  evidenced"（X 侧真实存在、链路未闭合）的候选收集进 partial_hits；
+  其前提命中实例的 motif 中间节点/末端 dst 转为新锚点
+  （_chain_anchors：须真实图节点且有出边，按实例频次 top-3，
+  排除老锚点）；深挖轮由 constructor 的 chain_context 注入
+  "已证实前序跳 + 新锚点 + 落点 Y"（CONSTRUCT_PROMPT 新增
+  {chain_section}），从新锚点出发假设下一跳。
+- **漂移闸**（_drift_ok）：深挖轮候选的 X 话题词（premise + 谓词
+  常量）必须与当前锚点有内容词重合，否则丢弃（off-chain）。
+- **预算分账**：深挖轮 ≤3，与正常轮共享总轮数硬顶 10；指纹去重
+  与死路剔除在深挖轮同样生效。trace 轮次带 chain:true + anchors，
+  报告 REASONING CHAIN 渲染 "round N (chain, anchors=...)"。
+
+### 回归（AIG 题）
+
+- 链式行走本轮未触发：G3 死因是 "premise evidence not found"
+  （X 侧在匹配域内无证据）与 support 阈值，不是 "premise evidenced"
+  ——触发条件严格是设计意图（无证据锚点不瞎挖）；锚点抽取/漂移闸/
+  反馈样本均有 mock 单测覆盖。
+- 规则资产库首次实质省验：reused=3、**dead_skipped=2**（历史负资产
+  指纹挡掉两条原样重提的 subject_to motif——报告里呈 proposed 未验）、
+  total=22。
+- B2 桥首次成桥（G3.R8 supported，0.4 封顶），但质量存疑：桥文提到
+  "sale to Blackstone"（Validus Re 买家是 RenaissanceRe），y 侧引文
+  泛化——B2 目前不过语义审计（_audit_expressed 只服务 _verify_graph）。
+  **backlog：桥结论也该过一道语义审计或出处一致性检查。**
+- 答案 $78M / associative 不变，零异常。
+
+## 2026-09-01（廿九）：Motif 升格为一等对象（型+例）
+
+### 定义修正（用户拍板的项目术语）
+
+motif = 规则（"型"）+ 匹配实例（"例"）的组合体：
+"(X)-[transfer]->(Y)" 是型，"张三给李四转账" 是例，motif 包含两者。
+区别于 GraphMeta 的 motif_menu——那是**类型级骨架榜**（待实例化的
+候选 motif，无实例），与实例化后的 Motif 是同一枚硬币的两面。
+
+### 实现
+
+- primitive.py 新增 `Motif` dataclass：rule（型：graph_pattern +
+  X/p₀ 谓词的引用）+ instances（例：赋值 h 的边行记录）+ n_total
+  （截断前真实规模）+ stats（per-hop 结构/话题统计）。
+- RulePrimitive 新增 `motif` 字段，核查时由 Ver 回填——规则对象
+  从此携带自己的匹配实例；to_dict() 只序列化 motif 概要
+  （n_total/n_instances/stats），实例本体走 evidence 通道。
+- verifier.match_motif / match_instances 返回类型 tuple → Motif
+  （唯一调用点 _verify_graph 适配）。
+- 下游从此消费同一个 motif 对象：验证（support/confidence 输入）、
+  反馈（样本回填 Ind）、深挖（_chain_anchors 从例里抽中间节点）、
+  前端（topology 子图 + 实例列表）。
+
+### 回归（AIG 题）
+
+零异常；trace 中 4 条 correlate 候选带 motif 概要；规则库
+reused=4。数值目标本轮未命中（C 通道 LLM 仲裁拒答，$78M 缺席）——
+该路径不经 Motif 改动，属已知运行间方差，非重构引入。
+
+## 2026-09-01（卅）：X/Y 查询指针——把 Plan 的"要分析什么"落成"在数据库里找什么"
+
+### 问题
+
+Plan 拆出的 X/Y（如 "credit rating agency requirements (2022 filing)"）
+只是**问题侧**的自然语言复述：它声明了这轮 QA 要分析什么，但不指向
+任何数据。Ind 拿到它之后还要自己再猜一遍"这段话对应图里/表里的什么"，
+猜错就造出"类型合法、实例为空"的 motif。
+
+### 方案：agq/pointer.py（纯数据探查，无 LLM）
+
+Plan 之后、目标执行之前，每个子问题的 X/Y 短语被解析成一份**查询指针**
+（PointerResolver.resolve），按子问题只算一次：
+
+- 锚点：实体提及 → `find_node` 存在性检查（AIG→'aig' ✓）；
+- 话题关键词：内容词（纯数字年份剔除——它已是 time 约束）；
+- 时间约束：短语年份（缺省回退问题时间窗）→ `<TICKER>_10k_<YEAR>.pdf`
+  来源文件约束，用 GraphMeta 数据边界校验在不在数据里；
+- 图通道：锚点邻边里与话题词重合的**真实节点**（1226 个节点命中
+  'credit rating agency' [subject_to(out)] 等）+ 命中节点上的候选
+  关系分布；
+- 指标通道：指标表里与话题词重合的**真实指标名**（行数 + 目标年份
+  覆盖标记——"target year NOT covered" 是诚实的死路提示）；
+- 路由裁决：graph / metrics / chunks（chunk 载体恒在兜底）。
+
+### 产物进三处
+
+1. console `[Ptr]` 块：逐短语列出 anchors/keywords/time/graph/metrics/route；
+2. `trace["plan"]["subquestions"][i]["pointers"]` 全量结构（report PLAN
+   段渲染一行摘要，前端可消费全量）；
+3. Ind 构造提示新增 QUERY POINTERS 段：motif 必须绑定指针里的真实
+   节点/关系/指标名；gar_form.md 新增 §4b——常量取自 POINTERS/
+   GROUNDING，"NO graph node" 的话题只能走 chunk_text 载体，
+   年份未覆盖的指标是死路。
+
+### 与既有机制的分工
+
+- `_topic_grounding`（目标级，Ind 循环内）管"目标文本话题 → 节点"
+  的接地与 fail-fast 路由；指针（子问题级，Plan 层）管"X/Y 槽位 →
+  全部存储"的查询规格。两者同源于邻边扫描，指针结果按锚点缓存复用。
+- 数值目标本就有 metric_keywords/year（一种手写指针）；指针把它推广
+  到所有 X/Y 短语，并补上"这个词表里的指标名到底存不存在、年份覆盖
+  与否"的数据校验。
+
+### 验证
+
+- 冒烟（假 store/metric_store）：节点命中、指标候选、年份覆盖、
+  纯约束短语（"2023"）路由 chunks、source_file 边界校验全过。
+- AIG 回归：[Ptr] 块正确解析 2 子问题 6 个短语；X 'Validus Re sale'
+  命中图节点 'sale of validus re' [completes/involved_in/discloses]
+  与指标 'non-cash consideration received from sale of validus re'；
+  G2 的指标-目标一致性守卫继续正确拒绑（'net investment income'）。
+
+## 2026-09-02（卅一）：证据池断流修复——anchor 正名 + 检索查询公司词面 + 锚窗引文
+
+### 病灶（逐项实证，AIG 评级题）
+
+gold 答案的 X 侧机制（"ratings triggers → collateral posting"，位于
+AIG_10k_2022.pdf p150 chunk_3）始终进不了证据池，逐通道排查：
+
+1. **planner 抛硬币**：同一短语上轮判 existential（会检索）本轮判
+   anchor（controller.py 的 anchor 分支 binding-only，零检索）；
+2. **向量饥饿**：问句/剥了所有格的 X 短语词面无公司名，嵌入落入
+   743 家年报的跨公司模板区，oversample-80 里本公司占 0 条，
+   ticker 过滤后返回 0 行（实证）；
+3. **词法扫描三宗罪**（未修，backlog）：x∧y 在 AIG 全库命中 2049 条，
+   `lexical_scan` 按行序扫描、第 80 命中早停、无相关性排序——
+   目标 chunk 是第 114 个命中，永远出局；
+4. B/B2 候选不回池（未修，backlog）；
+5. **Syn 引文头截断 220 字**：决定性段落（collateral）在 chunk
+   中部 1200 字开外，进了池也看不见。
+
+### 修复（三处 + 一处）
+
+- **anchor 正名规则**（controller.run，确定性无 LLM）：目标文本与
+  任一子问题 X/Y 槽位的内容词重叠 ≥0.5 即剥夺 anchor 标签，降级为
+  existential 关联走检索——X 槽位的短语是"待求内容"不是纯指代。
+  回归中 planner 再次贴错（anchor），规则触发（overlap 1.00）。
+- **检索查询公司词面后缀**（`_vector_facts`）：tickers 过滤激活且
+  查询不含公司词面时，把 ticker 后缀进查询（`"... (2022 filing) AIG"`，
+  实证目标 chunk 从 0 行升至第 2 名；前缀式/所有格式均劣化，数据
+  驱动选型）。所有检索通道（存在性/B/C）受益。
+- **问句目标的 X/Y 短语检索**（`_xy_facts`）：问句式目标
+  （how/what/whether...）追加所属子问题的 X/Y 名词短语检索
+  （per_query=3）。
+- **Syn 引文锚定窗口**（synthesizer `_retrieved_quotes`）：600 字
+  关键词锚窗（`_anchor_window`）替代头截断，pool 块锚词=问题，
+  目标块锚词=目标文本。
+
+### 回归（AIG 题，216s）
+
+- 正名规则触发 ×2；G3 ret_facts 0→11（含 p150 chunk_3）；证据池
+  30→51 条；4 verified，associative。
+- 答案首次写出 gold Chunk 1 的机制原文（ratings triggers →
+  collateral posting → liquidity，引 ppage_150）+ $78M + 出售确认；
+  G3 因果链保持诚实 UNKNOWN——gold 的 "directly influenced" 本身
+  是无出处的推断，桥 LLM 拒搭是设计意图（宁可 UNKNOWN 也不错连）。
+
+## 2026-09-02（卅二）：Syn 输出结构契约——`## SUMMARY` 固定收尾段
+
+### 问题
+
+前端答案气泡的"总结"时有时无、标题漂移（历史 run 里出现过
+**Summary** / **Overall synthesis:** / **Overall synthesis** 三种）。
+定位：前端（app.js renderAnswerBubble）只是忠实搬运
+`trace.answer_text`；根源在 Syn——`SYN_PROMPT` 只要求
+"address each sub-goal... concise answer"，收尾节标题由 LLM 自由
+发挥，没有结构契约，前端没有稳定字段可依赖。
+
+### 修法（治本，后端定契约）
+
+- `synthesizer.py`：`SYN_PROMPT` 增加强制输出结构——逐子目标小节
+  （`**Sub-goal N: ...**`）+ 收尾段必须以独立行 `## SUMMARY` 开头
+  （2-4 句直接回答原问题，machine-read，不得改名不得省略）。
+  新增 `split_summary(text)`：按行锚定的 summary 标题正则
+  （容忍 `## Summary:` 等漂移写法）切分全文为 (body, summary)，
+  无标记时 summary=None（fallback 文本走旧展示）。
+- `controller.py`：trace 新增 `answer_body` / `answer_summary`
+  两字段；`answer_text` 保留全文不动（CLI/报告兼容）。
+- `report.py`：build_report 增加 `summary` 字段。
+- `frontend/server.py`：响应透传 `answer_body` / `answer_summary`。
+- 前端（app.js + styles.css + i18n.js，app.html bump v=34）：
+  有 `answer_summary` 时总结段高亮展示（左边框卡片），逐子目标正文
+  收进 `<details>` 折叠（"逐子目标详细展开"）；无契约字段的老记录
+  回退整段 `answer_text` 原样展示。
+
+### 验证
+
+- `split_summary` 单测：标准标记 / 漂移标题 / 无标记 fallback /
+  仅总结无正文，四例通过；py_compile 四文件通过；node --check
+  app.js / i18n.js 通过。
+- AIG 题端到端回归（outputs/summary_contract_regression.log）。
+
+## 2026-09-03（卅三）：Syn 三级回答协议——验证是信任分级，不是输出闸门
+
+### 问题
+
+过度突出 verified 结论：子目标没过验证关就整段拒绝，答案全是
+"no verified evidence"。但检索层明明已拿到材料（如 Robbins 的
+职务披露就在证据池里），只是没有"强关联验证"而已——验证应该是
+信任的分级标签，不该是有无输出的闸门。
+
+### 修法（synthesizer.py `SYN_PROMPT`，纯 prompt 契约）
+
+子目标回答改三级协议，每节开头必须打一个状态标签行：
+
+- **[VERIFIED]**：有已验证结论——按可信等级陈述（不变）；
+- **[UNVERIFIED — retrieval-based]**：无验证结论但有检索上下文——
+  **必须**给出上下文支持的最佳信息性回答（转述+归因），但不得
+  表述为已验证。诚实标注的回答远好于干巴巴的拒绝；
+- **[NO EVIDENCE]**：两者皆无——明说未找到相关证据。
+
+关系型/开放型部分同步放宽：无验证结论时仍须基于检索上下文给出
+interpretive 信息性回答（"is consistent with" 级措辞 + 标签）。
+SUMMARY 段每部分须标注 (verified) / (retrieval-based, unverified)。
+
+设计底线不破：可信等级、验证门槛、"宁可 UNKNOWN 也不错数"全部
+不变——变的是**呈现层**，未验证信息以明确标签进入答案，而不是
+被挡在答案之外。
+
+### 验证
+
+- py_compile 通过；CSCO APJC 题端到端回归
+  （outputs/tiered_answer_regression.log）。
+
+## 2026-09-05（卅四）：SOTA baseline 复现——HippoRAG / GraphSearch（同库同题对比）
+
+### 目的
+
+给 AGQ 配 SOTA 对照组。原则：**复用同一 benchmark、同一图、同一
+chunk 索引、同一 LLM 网关**，差异只在方法本身。两个 baseline 都是
+"检索+生成"，无规则归纳与验证、无可信等级——这正是对比点。
+
+### 方法（essence 级复现，非官方代码）
+
+- **HippoRAG**（NeurIPS 2024, arXiv:2405.14831；v2 ICML 2025,
+  arXiv:2502.14802，`src/graphrag/baselines.py HippoRAGBaseline`）：
+  LLM 查询实体抽取（规则 n-gram 兜底）→ find_node 链接 →
+  实体图 PPR（damping=0.5，查询实体为 teleport，CSR 对称化后
+  scipy 幂迭代；backend 自带 pagerank 是纯 Python 双层循环，
+  2.4M 节点不可用，且不支持 personalization）→ passage 得分 =
+  其包含实体的 PPR 分加总（官方做法，bincount 向量化）+ dense
+  检索名次分（HippoRAG 2 混合）→ top-10 chunk 交 LLM 回答。
+  实体→passage 映射由 `scripts/build_hipporag_index.py` 离线构建
+  （103 个三元组分片 → 唯一 (entity|target, chunk_row) 对，
+  chunk_id 只在单文件内唯一，借 chunk 索引 metadata 映射全局
+  chunk_row），产物 `outputs/indexes/hipporag/entity_passages.parquet`。
+- **GraphSearch**（arXiv:2509.22009，`GraphSearchBaseline`）：
+  agentic 循环——LLM 查询分解 → 双通道检索（语义 = chunk 向量；
+  结构 = 链接实体的 1-hop 三元组）→ LLM 反思（证据够不够 /
+  改写查询，最多 3 轮）→ 汇总回答。
+
+### CLI
+
+`scripts/ask.py --model {agq,hipporag,graphsearch}`（默认 agq 不变）；
+原 `--model`（LLM 型号覆盖）更名 `--llm-model`。baseline 路径跳过
+metric store / rule store / AGQ 管线，输出
+`{question, model, answer, elapsed, retrieved, gold_answer?}`。
+
+### 验证
+
+- py_compile 三文件通过；AIG 题双 baseline 冒烟（见 outputs/
+  graphsearch_smoke.log 与 hipporag 对应日志）。
+
+### 冒烟结果（AIG 评级/Validus 题，benchmark qid 2）
+
+- 首跑双 baseline 均拒答——定位出 passage 900 字截断把 $78M 决定性
+  内容切掉（与 AGQ 侧锚窗修复同一教训）；改 `_format_passages`
+  默认全文后重跑：
+- **HippoRAG**（17.5s）：正确答出 pre-tax loss **$78M**（引
+  AIG_10k_2023#page_137，含 $2.7B 现金 + $290M 股票对价）；评级
+  机制侧如实说未见。PPR 通道把概率质量集中在 AIG 年报（封面页
+  偏高，hub 实体的预期行为），dense 通道把 p137 拉进 top-10。
+- **GraphSearch**（12.5s）：拒答但给出相关发现（AIG Credit
+  Management 出售 $14M 税前损失）并明确标注非 Validus Re——
+  语义通道无公司锁定，被 743 家年报模板稀释（AGQ Ret 层修过的
+  "向量饥饿"，baseline 保持朴素恰成对照）。
+
+## 2026-09-05（卅五）：证词陈列 bug——验证通过却被答案推翻（AIG 题对比反思）
+
+### 起因
+
+同题对比：HippoRAG 答出 $78M，AGQ 却答"无证据表明 Validus Re 被
+出售"。复现 trace（outputs/agq_repro.log）逐层定位，真相比"验证太严"
+更冤：
+
+1. **G5（是否出售）其实验证通过了**——supported/associative，证据
+   定位 AIG_10k_2023.pdf#ppage_137；
+2. 但 attach 的证词实例**头 200 字是同页的 AIG Life 交易段**
+   （该 chunk 依次讲 AIG Life → Laya Healthcare → … → Validus Re，
+   决定性段落在 chunk 中部）;
+3. Syn 读到"已验证结论 + 一段讲 AIG Life 的证词"，合理地推翻标签，
+   答案写成 "[UNVERIFIED] 无证据表明出售"。
+
+根因：卅一的锚窗修复只覆盖了检索引文（`_retrieved_quotes`)，漏了
+验证规则的证词引文——`_evidence_quotes` 仍是 200 字头截断。
+HippoRAG 赢在 chunk 全文直读；AGQ 验证成功了却输在证词陈列。
+
+G4（$78M）则是数值链三方差叠加：向量检索未捞回 p137（捞到 p188
+脚注）；metric 消歧 21 簇全拒（该值在叙述句不在指标表）;C 通道
+锁 17 chunk 但仲裁拒答（运行间方差，已知）。
+
+### 修复（synthesizer.py）
+
+- `_evidence_quotes`：200 字头截断 → premise 内容词锚定窗口
+  （600 字，复用 `_anchor_window`/`_quote_words`）。
+- `SYN_PROMPT` 三级协议补强：有 [supported/...] 行的子目标**必须**
+  打 [VERIFIED]，禁止 LLM 按自己对引文的理解降级/推翻已验证结论。
+
+### 回归（修复后同题，outputs/agq_repro2.log）
+
+- G4 出售确认 [VERIFIED](ppage_137);G5 $78M 经 C 通道
+  narrative_lookup 验证通过 [VERIFIED](value=78000000, ppage_137);
+  机制侧保持诚实 unknown（audit：泛风险陈述，无显式机制）。
+- SUMMARY 正确分级："...not shown to have influenced...
+  (retrieval-based, unverified). ...sold Validus Re on November 1,
+  2023, net pre-tax loss $78 million (verified)"——验证结论不再
+  在呈现层丢失。
+- 遗留：C 通道仲裁运行间方差仍在（本 run 过、上 run 拒）,
+  backlog 门③④（lexical_scan 排序 / 数值候选回池）不变。
+
+## 2026-09-06（卅六）：推理加速——探针先行 + 判定尾延迟封顶 + C 通道投机并行
+
+### 剖面（先测量再优化）
+
+新增探针：Int/Plan/每 goal/Syn 分段计时 + LLMClient 调用统计
+（次数/累计秒/超 10s 慢调用打印）+ `[Perf]` 汇总。AIG 题定位：
+15 次 LLM 调用不是太多，是 G4 数值目标的关键路径——metric 消歧
+（开思考）→ C 通道金额仲裁（开思考，实测 58.5-115.5s）串行，
+全程 142.5s ≈ G4 的 120s + 头尾。
+
+### 两刀
+
+- **判定调用墙钟中止**（llm_client.py `_call_with_deadline`）：
+  httpx 的 timeout 是"每次 socket 读"超时，思考模型持续滴 token
+  永不触发（115.5s 顶着 40s timeout 跑完，实证）；改为线程执行 +
+  队列墙钟死线，6 处开思考判定调用（存在性/消歧/仲裁/审计/B/B2）
+  统一 40s 封顶，超时自动关思考重试同一 prompt（质量优先、尾延迟
+  封顶）。
+- **C 通道投机并行**（controller 数值分支）：一进 numeric_lookup
+  就并行启动指标通道与 C 通道（原是消歧失败才启动 C）；指标先成
+  则 C 结果弃用（daemon 线程不 join），指标落空则 C 已在途中——
+  G4 从两者之和变为 max。
+
+### 效果（AIG 题，同题同库）
+
+墙钟 142.5s → 112.0s（-21%）；单次调用 115.5s 的尾部消失
+（最重调用 42.5s）；质量无退化（$78M 仍 verified/ppage_137，
+出售确认，机制诚实 unknown）。新关键路径：G3 的 B2 桥判定
+（40s 中止 + 关思考重试 42.5s）与 G4 的消歧+仲裁。
+
+### 后续可选（按收益排序）
+
+- 判定输入瘦身：仲裁/桥判定的候选窗口排序截断（即 backlog 门③
+  的排序修复），思考时长随候选数下降；
+- Ind→Ver 同轮多候选的验证并行；
+- LLM 判定结果跨 run 磁盘缓存（benchmark 反复跑收益大）；
+- 启动 39s（图 15s + 嵌入 20s + 指标 4s）：交互场景用常驻
+  server（前端已是）而非 CLI。
+
+## 2026-09-06（卅七）：答案结果缓存——展示场景免重算
+
+### 需求
+
+演示/重复运行同一问题不再重算（一次 2-3 分钟的管线不可接受）。
+
+### 设计（`src/graphrag/answer_cache.py`）
+
+- key = sha1(规范化问题 | 方法 | 图版本)；问题规范化（大小写/空白）
+  不挡命中；图版本 = graph_path mtime，**KG 重建后旧缓存自动失效**;
+- value = ask.py 的两份产物（report + trace），命中即整体回放——
+  不加载图/嵌入、不调 LLM，秒回；
+- 原子写（tmp + os.replace），缓存损坏按未命中降级。
+
+### 接入口子（两处共用）
+
+- `scripts/ask.py`：参数解析后立即查缓存（在 15s 图加载/20s 嵌入
+  加载**之前**），命中直接写 --output 并打印回放；miss 跑完管线
+  自动入库（agq/baseline 双分支都写）。`--no-cache` 强制重算并
+  刷新；`--cache-dir` 默认 outputs/answer_cache。
+- 前端 `/api/query`：命中回放 trace（`_record_from_trace` 统一
+  live/回放契约，响应带 `cached: true`）；miss 走常驻管线后入库。
+  QueryRequest 加 `no_cache` 字段。
+
+### 演示题（已填充）
+
+CSCO APJC / AIG 评级与 Validus / INTC vs NVDA SBC 三题。
+
+### 验证
+
+三题填充完成（outputs/answer_cache/ 三个文件）；同题复跑
+**0.5s 命中回放**（原 2-3 分钟管线），report/trace 完整落盘。
+三题答案质量：Q1 reproducible（$701M decrease，纠正题干预设）、
+Q2 $78M verified、Q3 associative（NVDA 侧 verified）。

@@ -16,6 +16,8 @@ const ReasoningChain = (() => {
     refuted: { background: "#fee2e2", border: "#dc2626" },
     unknown: { background: "#f1f3f6", border: "#6b7280" },
     suspended: { background: "#fef3c7", border: "#d97706" },
+    // 提出但未验证（如 Ind⇄Ver 里去重跳过的重复候选）
+    proposed: { background: "#e0e7ff", border: "#4f46e5" },
   };
 
   /** container element -> {network, candidatesByNodeId} */
@@ -24,9 +26,16 @@ const ReasoningChain = (() => {
 
   /** 封顶等级（与 src/graphrag/agq/report.py _confidence_level 同一映射）。 */
   function capLevelOf(cand) {
+    // 单见证叙述来源（C 通道金额回退 / B 通道机制判定 / B2 推断桥）
+    // 封顶 associative——文本判定，不得标 reproducible
+    const comp = (cand && cand.evidence && cand.evidence.computed) || {};
+    if (comp.discovery === "chunk_fallback" ||
+        comp.kind === "narrative_mechanism" || comp.kind === "narrative_bridge") {
+      return "associative";
+    }
     const op = cand?.operator;
     if (op === "contribute" || op === "prescribe" || op === "forecast") return "contributory";
-    if (op === "aggregate" || op === "compare") return "reproducible";
+    if (op === "aggregate" || op === "compare" || op === "fact_lookup") return "reproducible";
     return "associative";
   }
 
@@ -163,6 +172,7 @@ const ReasoningChain = (() => {
     container.querySelector(".empty-hint")?.remove();
     network.setData({ nodes: new vis.DataSet(nodes), edges: new vis.DataSet(edges) });
     window.__chainNet = network; // debug/测试钩子（最后一个渲染的容器）
+    (window.__chainNets = window.__chainNets || []).push(network); // 全部子图
     // 手工定位：首帧绘制后按真实节点包围盒 fit 一次；
     // 字体就绪后再补一次，修正文本测量的边缘裁切
     network.once("afterDrawing", () => network.fit({ animation: false }));

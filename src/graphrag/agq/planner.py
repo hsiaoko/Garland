@@ -1,10 +1,12 @@
 """Int + Plan：问题规范化与目标分解（大模型分析控制层）。
 
 对应论文表 1：
-- Int：规范化问题（意图对齐 + 符号接地）——明确分析类型、对象、指标、
-  时间范围与约束 → 规范化问题 q̂；**不做拆分**；
-- Plan：拆分子问题（含 X/Y 槽位与 depends_on 数据依赖），分解分析目标，
-  区分可直接检索（进 Ret）和需要推导（进 Ind→Ver）的子目标，规划执行顺序。
+- Int：意图对齐 + 规范化重写（NL → canonical 三段式：规范文本 + 符号表 +
+  意图先验）——符号接地（entities/tickers/时间窗/约束/锚点）在这里完成；
+  **不做拆分、不做逐子题类型判决**（type/Y 只是主导读法 primary_*）；
+- Plan：消费 canonical + symbols（原始问题为权威），拆分子问题（含 X/Y
+  槽位与 depends_on 数据依赖），分解分析目标，区分可直接检索（进 Ret）
+  和需要推导（进 Ind→Ver）的子目标，规划执行顺序。
 """
 import json
 import time
@@ -91,29 +93,58 @@ def _norm_subquestions(raw: Any, query: str) -> List[Dict[str, Any]]:
                 "x": [], "y": query, "depends_on": []}]
     return out
 
-INT_PROMPT = """You are normalizing an analytical question over an enterprise knowledge graph.
+INT_PROMPT = """You are rewriting an analytical question over an enterprise knowledge graph
+into a CANONICAL form. You are NOT solving it and NOT decomposing it into
+sub-questions — decomposition and per-sub-question typing are the planner's
+job. Your job: intent alignment + rewriting arbitrary natural language into
+a standard description + grounding every referring expression onto symbols
+that actually exist in this dataset.
 
 Dataset context: {dataset_context}
 
-Normalization ONLY — do NOT decompose the question into sub-questions
-(that is the planner's job). Ground every referring expression onto symbols
-that actually exist in this dataset:
+Output a JSON object with:
 
-1. analysis_type: one of "factual" (the answer is an entity/relation/attribute
-   already recorded in the KG — who/what/which/when direct lookups),
-   "descriptive" (aggregate/compare/trend), "diagnostic" (why),
-   "predictive" (what will happen), "prescriptive" (how to make it happen)
-2. target: the metric/phenomenon to analyze (Y)
-3. y: Y as ONE short predicate phrase, direction-free (e.g.
-   "net pre-tax loss from the Validus Re sale"); for diagnostic questions
-   this is the phenomenon to explain
-4. x_hints: candidate driver factors EXPLICITLY given in the question
-   (e.g. ["credit rating agency requirements (2022 filing)"]); [] if none
-5. objects: the entities involved (companies, people, products...)
-6. tickers: stock ticker symbols for the companies if known (e.g. "CSCO" for
-   Cisco), else [] — the KG keys each company's own filings by its ticker
-7. time_window: the time range if any (stay within the dataset years above)
-8. constraints: any explicit constraints
+1. "canonical": a normalized restatement of the question. Rules:
+   - NAME intermediate quantities as variables and bind them before use, e.g.
+     "Let R2023 = Cisco[CSCO]'s APJC revenue (FY2023); R2024 = ... (FY2024).
+     Compute D = R2024 - R2023 (dollar increase). AND: analyze how D relates
+     to Charles H. Robbins' executive responsibilities GIVEN Cisco[CSCO]
+     filings.";
+   - resolve every anaphora ("this growth", "the company", "these charges")
+     to the variable/entity it refers to;
+   - tag each entity at first mention with its grounded symbol: Name[TICKER];
+   - use ONLY these connectives between clauses: "AND" (independent parts),
+     "COMPARE" (side-by-side difference), "HOW DOES X RELATE TO / INFLUENCE Y"
+     (diagnostic), "WHAT DOES THIS REVEAL ABOUT" (interpretive),
+     "GIVEN" (premise/constraint clause);
+   - keep every constraint VERBATIM (years, filing attributions like
+     "described in the 2022 filing", dollar amounts, negations) — never
+     paraphrase a constraint away;
+2. "intent_hint": "simple(<type>)" or "compound(<type> + <type>)" with
+   <type> in factual|descriptive|diagnostic|predictive|prescriptive —
+   a PRIMARY reading only; final per-sub-question typing is the planner's;
+3. "primary_y": the main phenomenon/metric asked about, ONE short phrase
+   (e.g. "dollar increase in APJC revenue 2023→2024");
+4. "symbols": {{
+     "entities": [{{"mention": "Cisco", "ticker": "CSCO", "node": "cisco"}},
+                  {{"mention": "Duke Energy's CEO", "resolve": true}}],
+     // mention = exactly as written; ticker = primary US listing ticker if
+     //   the entity is a company (the KG keys each company's own filings by
+     //   its ticker); node = the lowercase KG node name when obvious;
+     // resolve: true marks UNNAMED references ("the CEO", "its chairman") —
+     //   do NOT invent a name; the planner will emit a lookup goal;
+     "time_window": ["2023", "2024"],
+     // years/ranges AS WRITTEN; flag years outside the dataset range with
+     // a "(outside data)" suffix instead of silently keeping them;
+     "metrics": ["APJC revenue"],
+     // metric/phenomenon names AS WRITTEN in the question;
+     "constraints": ["..."],
+     // explicit constraints, VERBATIM;
+     "anchors": [{{"value": 35000000, "year": 2021,
+                   "context": "policyholder benefits and claims"}}]
+     // dollar amounts / concrete values EMBEDDED in the question text
+     // (number as float; they later anchor value-based ticker validation)
+   }}
 
 Question: {query}
 
@@ -121,10 +152,23 @@ Respond with ONLY a JSON object, no other text."""
 
 PLAN_PROMPT = """You are planning how to answer an analytical question.
 
-Normalized question (from Int):
+Canonical question form (from Int — a normalized rewrite; the ORIGINAL
+question below is AUTHORITATIVE if they conflict, and constraints in
+"symbols.constraints" are verbatim):
 {int_result}
 
 Original question: {query}
+
+How to consume the canonical form:
+- the canonical text NAMES intermediate quantities (R2023, D, ...). A clause
+  referencing another clause's variable (e.g. "how D relates to ...") is
+  DEPENDENT on it — that becomes depends_on in STEP 1;
+- symbols.entities with "resolve": true are UNNAMED references (e.g. "the
+  CEO of X") — emit an "anchor" or "fact_lookup" goal to identify them;
+- symbols.anchors are dollar values embedded in the question — keep them in
+  the text of the sub-goal they belong to (they later anchor value checks);
+- symbols.time_window entries suffixed "(outside data)" are years the
+  dataset does not cover — do NOT emit numeric goals for them.
 
 STEP 1 — Decompose the question into sub-questions. SPLIT POLICY:
 - SPLIT when the question fuses multiple interrogative parts (two question
@@ -275,18 +319,53 @@ class Planner:
         )
         try:
             response = self._chat_retry(prompt)
-            return json.loads(self._extract_json(response))
+            return self._normalize_int(
+                json.loads(self._extract_json(response)), query)
         except Exception as e:
             print(f"  [Int] parse failed ({e}), using defaults")
-            return {
-                "analysis_type": "descriptive",
-                "target": query,
-                "y": query,
-                "x_hints": [],
-                "objects": [],
-                "time_window": None,
-                "constraints": [],
-            }
+            return self._normalize_int({}, query)
+
+    @staticmethod
+    def _normalize_int(data: Dict[str, Any], query: str) -> Dict[str, Any]:
+        """Int 三段式产出的归一 + 派生旧版字段（下游 controller/report/
+        前端仍消费 target/y/tickers/objects 等键，在这里从 symbols 派生，
+        协议只认 canonical/intent_hint/primary_type/primary_y/symbols）。"""
+        if not isinstance(data, dict):
+            data = {}
+        symbols = data.get("symbols")
+        if not isinstance(symbols, dict):
+            symbols = {}
+        entities = [e for e in (symbols.get("entities") or [])
+                    if isinstance(e, dict) and e.get("mention")]
+        tickers = [str(e["ticker"]).upper() for e in entities if e.get("ticker")]
+        objects = [str(e["mention"]) for e in entities]
+        primary_y = str(data.get("primary_y") or query)
+        out = {
+            # 新协议字段
+            "canonical": str(data.get("canonical") or query),
+            "intent_hint": str(data.get("intent_hint") or "simple(descriptive)"),
+            "primary_type": str(data.get("primary_type") or "descriptive"),
+            "primary_y": primary_y,
+            "symbols": {
+                "entities": entities,
+                "time_window": symbols.get("time_window"),
+                "metrics": [str(m) for m in (symbols.get("metrics") or [])],
+                "constraints": [str(c) for c in
+                                (symbols.get("constraints") or [])],
+                "anchors": [a for a in (symbols.get("anchors") or [])
+                            if isinstance(a, dict)],
+            },
+            # 派生的旧版兼容字段（report/前端/controller 消费）
+            "analysis_type": str(data.get("primary_type") or "descriptive"),
+            "target": primary_y,
+            "y": primary_y,
+            "x_hints": [],  # X/Y 槽位归属 Plan（见 PLAN 段），Int 不再产出
+            "objects": objects,
+            "tickers": tickers,
+            "time_window": symbols.get("time_window"),
+            "constraints": symbols.get("constraints") or [],
+        }
+        return out
 
     def plan(self, int_result: Dict[str, Any],
              query: Optional[str] = None,

@@ -42,14 +42,15 @@ def build_kg_from_df(
         }
         metadata_cols = [c for c in df.columns if c not in core_cols]
 
-    for _, row in df.iterrows():
-        metadata = {col: row[col] for col in metadata_cols}
+    for row in df.itertuples(index=False):
+        rec = row._asdict()
+        metadata = {col: rec[col] for col in metadata_cols}
         store.add_triplet(
-            entity=str(row[entity_col]),
-            relation=str(row[relation_col]),
-            target=str(row[target_col]),
-            entity_type=str(row[entity_type_col]),
-            target_type=str(row[target_type_col]),
+            entity=str(rec[entity_col]),
+            relation=str(rec[relation_col]),
+            target=str(rec[target_col]),
+            entity_type=str(rec[entity_type_col]),
+            target_type=str(rec[target_type_col]),
             metadata=metadata,
         )
 

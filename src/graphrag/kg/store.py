@@ -73,10 +73,10 @@ class KGStore:
         return self.backend.find_node(name)
 
     def get_edge_metadata(
-        self, entity: str, target: str
+        self, entity: str, target: str, relation: Optional[str] = None
     ) -> Optional[Dict[str, Any]]:
-        """获取指定边的元数据。"""
-        return self.backend.get_edge_metadata(entity, target)
+        """获取指定边的元数据；relation 指定多重图中的具体关系。"""
+        return self.backend.get_edge_metadata(entity, target, relation)
 
     def multi_hop_neighbors(
         self,

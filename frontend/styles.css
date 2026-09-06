@@ -74,6 +74,25 @@ body {
   letter-spacing: .05em; color: var(--muted);
 }
 
+/* ---------- skill editor drawer ---------- */
+.drawer-wide { width: 640px; }
+.skill-body { display: flex; flex-direction: column; gap: 10px; }
+.skill-toolbar { display: flex; align-items: center; gap: 10px; }
+.skill-toolbar select {
+  border: 1px solid var(--border); border-radius: 7px; padding: 5px 8px;
+  font-size: 12px; background: #fff; color: var(--text);
+}
+.skill-path { font-size: 11px; color: var(--muted); font-family: ui-monospace, monospace; }
+#skill-editor {
+  flex: 1; min-height: 320px; resize: vertical;
+  border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+  line-height: 1.55; color: var(--text); background: #fff; white-space: pre;
+}
+#skill-editor:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.skill-actions { display: flex; align-items: center; gap: 12px; }
+.skill-status { font-size: 12px; color: var(--muted); }
+
 .stat-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
 .stat-card {
   border: 1px solid var(--border); border-radius: 8px; padding: 10px;
@@ -152,6 +171,9 @@ body {
 .status-refuted    { background: #fee2e2; color: #991b1b; }
 .status-unknown    { background: #eef0f3; color: #4b5563; }
 .status-suspended  { background: #fef3c7; color: #92400e; }
+.status-proposed   { background: #e0e7ff; color: #3730a3; }
+.status-binding    { background: #f5f3ff; color: #6d28d9; }
+.hint-pill { background: #f5f3ff; color: #6d28d9; margin-left: 4px; }
 .type-pill { background: #dbeafe; color: #1d4ed8; }
 .tag {
   display: inline-block; padding: 2px 8px; border-radius: 6px;
@@ -175,6 +197,20 @@ body {
 .msg.assistant { align-self: flex-start; background: #f1f3f6; border-bottom-left-radius: 2px; }
 .msg.error { align-self: flex-start; background: #fee2e2; color: #991b1b; }
 .msg .answer-text { margin: 0 0 8px; }
+.msg .answer-text p { margin: 0 0 6px; }
+.msg .answer-text p:last-child { margin-bottom: 0; }
+/* Syn 结构契约：总结段高亮为"最终答案"，逐子目标正文默认折叠 */
+.msg .answer-summary {
+  margin: 0 0 8px; padding: 8px 10px; border-left: 3px solid var(--accent);
+  background: #fff; border-radius: 6px; font-weight: 500; white-space: pre-wrap;
+}
+.msg .answer-summary p { margin: 0 0 4px; }
+.msg .answer-summary p:last-child { margin-bottom: 0; }
+.msg .answer-details summary {
+  cursor: pointer; font-size: 12px; color: var(--accent); margin-bottom: 6px;
+}
+.msg .answer-details summary::before { content: "▸ "; }
+.msg .answer-details[open] summary::before { content: "▾ "; }
 .msg .msg-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; }
 .msg .msg-meta .elapsed { font-size: 11px; color: var(--muted); }
 .msg .inspect-btn {
@@ -360,7 +396,28 @@ body {
 .ev-quote {
   margin: 0; padding: 6px 10px; border-left: 3px solid #0f766e;
   background: #f8fafc; font-size: 12px; color: #334155; border-radius: 0 6px 6px 0;
+  overflow-x: auto; /* 宽表格在窄面板内横向滚动 */
 }
+.ev-quote p { margin: 4px 0; line-height: 1.55; }
+
+/* ---- Markdown 美化输出（md.js） ---- */
+.md-h2, .md-h3 { font-weight: 700; color: #1e293b; margin: 8px 0 3px; }
+.md-h2 { font-size: 13px; }
+.md-h3 { font-size: 12px; }
+.md-ul { margin: 4px 0; padding-left: 18px; font-size: 12px; line-height: 1.55; }
+.md-table {
+  border-collapse: collapse; margin: 6px 0; min-width: 100%;
+  font-size: 11.5px; background: #ffffff;
+}
+.md-table th, .md-table td {
+  border: 1px solid #e2e8f0; padding: 4px 8px; text-align: left; vertical-align: top;
+  word-break: break-word;
+}
+.md-table th { background: #f1f5f9; color: #475569; font-weight: 600; }
+.md-table td:not(:first-child), .md-table th:not(:first-child) { white-space: nowrap; }
+.md-table tbody tr:nth-child(even) { background: #f8fafc; }
+.ed-chunk { overflow-x: auto; }
+.ed-chunk .md-table th, .ed-chunk .md-table td { padding: 3px 6px; }
 .action-card { border: 1px solid #e5e7eb; border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; }
 .action-card.ok { border-left: 3px solid #0f766e; }
 .action-card.bad { border-left: 3px solid #d97706; opacity: .75; }
@@ -425,6 +482,41 @@ body {
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .chain-graph.subq-graph { flex: none; height: 210px; margin: 0; }
+
+/* ---- 目标判定条（goal verdicts，对应日志 GOALS 一节） ---- */
+.goal-verdicts {
+  display: flex; flex-direction: column; gap: 3px;
+  padding: 4px 6px; margin-bottom: 6px;
+  border: 1px solid #e5e7eb; border-radius: 8px; background: #fafafa;
+}
+.gv-row { display: flex; align-items: baseline; gap: 6px; font-size: 11px; }
+.gv-icon { flex-shrink: 0; font-weight: 700; width: 12px; text-align: center; }
+.gv-icon.gv-supported { color: #16a34a; }
+.gv-icon.gv-unknown { color: #dc2626; }
+.gv-icon.gv-binding { color: #6d28d9; }
+.gv-gid { flex-shrink: 0; font-family: ui-monospace, monospace; font-weight: 700; color: var(--muted); }
+.gv-kind { flex-shrink: 0; }
+.gv-goal { color: #334155; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gv-reason { flex-basis: 100%; padding-left: 18px; color: #991b1b; font-size: 10.5px; }
+
+/* ---- Int 规范化形式（canonical q̂） ---- */
+.intent-canonical { margin-top: 4px; font-size: 11px; }
+.intent-canonical summary { cursor: pointer; color: var(--muted); text-transform: uppercase; font-size: 10px; letter-spacing: .04em; }
+.intent-canonical p {
+  margin: 4px 0 0; padding: 6px 10px; background: #f8fafc; border-left: 3px solid #6366f1;
+  border-radius: 0 6px 6px 0; color: #334155; font-family: ui-monospace, monospace; font-size: 11px;
+  white-space: pre-wrap; word-break: break-word;
+}
+
+/* ---- 叙述型规则的 motif 兜底（无拓扑约束） ---- */
+.motif-narrative {
+  padding: 10px 12px; border: 1px dashed #c7d2fe; border-radius: 8px;
+  background: #f5f7ff; font-size: 12px; color: #4338ca; text-align: center;
+}
+
+/* ---- 引文出处 ---- */
+.ev-cite { font-size: 10px; color: var(--muted); margin-top: 2px; font-family: ui-monospace, monospace; }
+.ev-hl { background: #fde68a; border-radius: 2px; padding: 0 1px; font-weight: 600; }
 
 /* ---- 分组谓词（X₁/X₂ 分量绑定） ---- */
 .pred-group { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; margin-top: 3px; }

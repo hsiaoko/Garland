@@ -149,6 +149,7 @@ def main() -> None:
         api_key=generation_cfg.get("api_key"),
         temperature=generation_cfg.get("temperature", 0.0),
         max_tokens=generation_cfg.get("max_tokens", 512),
+        disable_thinking=generation_cfg.get("disable_thinking", False),
     )
     print(f"[Eval] LLM client initialized in {time.time() - t0:.2f}s")
 

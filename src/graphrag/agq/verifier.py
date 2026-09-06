@@ -6,12 +6,13 @@
 - 结合支持度、置信度、证据覆盖度及类型特定成立条件确定候选状态与可信等级；
 - 从反例分布提取修正约束（增加条件 / 划分群体 / 调整时间范围 / 终止分支）。
 """
+import json
 import math
 import re
 from typing import Any, Dict, List, Optional
 
 from graphrag.agq.operators import get_operator
-from graphrag.agq.primitive import RulePrimitive
+from graphrag.agq.primitive import Motif, Predicate, RulePrimitive
 from graphrag.agq.types import CandidateStatus, Confidence
 from graphrag.kg.store import KGStore
 
@@ -72,6 +73,67 @@ Which cluster's source lines describe the SAME thing the premise is about
 Respond with ONLY the cluster number, or -1 if none match."""
 
 
+def _anchor_window(text: str, words: List[str], width: int,
+                   lead: int = 60) -> str:
+    """关键词锚定窗口（替代头截断的证据摘录）。
+
+    filing chunk 常达数千字符，决定性内容常在文中部（实测：评级触发
+    条款排在评级刻度表之后 1000+ 字符）；头截断让下游 LLM 永远只看到
+    开头，答非所证。选"锚词覆盖最多"的窗口（平局取靠前）；命中点距
+    窗左缘 lead 字符以内，窗口再被下游截到 ~200 字时关键词仍在窗内。
+    无命中退回头截断。"""
+    body = " ".join(str(text).split())
+    low = body.lower()
+    hits: List[tuple] = []
+    for w in words:
+        wl = str(w).lower().strip()
+        if len(wl) < 3:
+            continue
+        start = 0
+        while True:
+            i = low.find(wl, start)
+            if i < 0 or len(hits) > 400:
+                break
+            hits.append((i, wl))
+            start = i + len(wl)
+    if not hits:
+        return body[:width]
+    best_start, best_score = 0, -1
+    for pos, _ in hits:
+        s = max(0, pos - lead)
+        score = len({w for p, w in hits if s <= p < s + width})
+        if score > best_score:
+            best_start, best_score = s, score
+    if best_start > 0:
+        # 对齐词边界，避免半截单词开头的摘录
+        sp = body.find(" ", best_start, best_start + 30)
+        if 0 < sp:
+            best_start = sp + 1
+    return body[best_start:best_start + width]
+
+
+# 证据语义审计（第三道关）：词法打标只数词不读意——泛风险段同时撞中
+# 前提词与目标词即被误判"成立"（实测：'评级要求→影响资产出售'的引证
+# 是分红/气候段）。SUPPORTED 规则的 top 证据由 LLM 复核是否真表达了
+# 断言；明确判否才降级 UNKNOWN（审计器不可用/故障不拦截）。
+_AUDIT_PROMPT = """You are auditing whether quoted evidence actually EXPRESSES a claimed rule.
+
+Claimed rule: {premise}
+Target: {target}
+
+Top evidence instances cited for this rule:
+{passages}
+
+Rules:
+- expressed=true ONLY if at least one passage actually states (or clearly
+  paraphrases) the claimed relation between premise and target.
+- A passage that merely contains some of the same words but talks about
+  something else does NOT count. Generic risk-factor boilerplate that does
+  not assert the claimed relation does NOT count.
+Answer with ONLY a JSON object:
+{{"expressed": true/false, "reason": "<short explanation>"}}"""
+
+
 class Verifier:
     """在 KG 上核查分析规则基元。
 
@@ -95,9 +157,76 @@ class Verifier:
         self.action_builder = action_builder
         self.formulas = formulas
 
+    # ---- 话题谓词下推（修匹配域稀释：先任意截断后打标的顺序缺陷）----
+
+    def _pushdown_preds(self, primitive: RulePrimitive,
+                        var: str) -> List[Any]:
+        """挑出可下推到匹配阶段的谓词（指定元组变量）：
+        sim_const（chunk_text/target/entity——子串包含，微秒级）与
+        eq_const(year/ticker——精确过滤）。方向/类型/连接谓词不下推。"""
+        out = []
+        want = {var.lower()}
+        if var.lower() == "t":
+            want.add("t0")  # 单边规则的变量可能是 t 或 t0
+        for p in primitive.x_predicates or []:
+            if str(p.var).lower() not in want:
+                continue
+            if p.kind == "sim_const" and p.attr in ("chunk_text", "target",
+                                                    "entity"):
+                out.append(p)
+            elif p.kind == "eq_const" and p.attr in ("year", "ticker"):
+                out.append(p)
+        return out
+
+    @staticmethod
+    def _word_variants(w: str) -> List[str]:
+        """词形变体（召回用，带词边界）：rating→ratings，agency→agencies，
+        避免子串匹配把 'rating' 吃进 'operating/generating'。"""
+        vs = {w, w + "s", w + "es"}
+        if w.endswith("y") and len(w) > 3:
+            vs.add(w[:-1] + "ies")
+        if w.endswith("s") and len(w) > 3:
+            vs.add(w[:-1])
+        return sorted(vs)
+
+    def _passes_pushdown(self, record: dict, preds: List[Any]) -> bool:
+        """召回优先的廉价预过滤（宁宽勿严，精细判定由打标阶段兜底）：
+        - sim_const：常量的内容词**任一**变体带词边界命中即过
+          （变体容忍单复数，词边界防 'rating'⊂'operating' 类误命中；
+          多谓词合取保证精度）；
+        - eq_const(year/ticker)：行值存在且不符才滤掉，缺失放行。"""
+        for p in preds:
+            if p.kind == "sim_const":
+                v = self._row_value(record, p.attr)
+                body = self._norm(v)
+                if not body:
+                    return False
+                words = self._content_words(str(p.const))
+                hit = False
+                for w in words:
+                    if any(re.search(r"\b" + re.escape(wv) + r"\b", body)
+                           for wv in self._word_variants(w)):
+                        hit = True
+                        break
+                if words and not hit:
+                    return False
+            else:  # eq_const year/ticker
+                v = self._row_value(record, p.attr)
+                if v is None:
+                    continue
+                sv = str(v)
+                if sv.endswith(".0"):
+                    sv = sv[:-2]
+                if p.attr == "year":
+                    if not (sv == str(p.const) or sv.startswith(str(p.const))):
+                        return False
+                elif self._norm(v) != self._norm(p.const):
+                    return False
+        return True
+
     def match_motif(self, primitive: RulePrimitive,
-                    limit: int = 2000, edge_cap: int = 300) -> tuple:
-        """motif（多变量图模式）连接匹配。
+                    limit: int = 2000, edge_cap: int = 300) -> Motif:
+        """motif（多变量图模式）连接匹配 → Motif（型+例一等对象）。
 
         graph_pattern.edges 为 1-2 条边的路径模式：
             [{"src": <实体名>, "relationship": r1, "dst_var": "x", "dst_type": T?},
@@ -105,33 +234,45 @@ class Verifier:
         第一条边从具体实体出发（controller 已绑定 src），后续边从
         src_var 引用的上一跳邻居继续。dst_var 把邻居节点绑定为变量。
 
-        返回 (扁平化实例列表, 匹配总数)：每个实例把路径上各边的
-        chunk_text 拼接（|| 分隔），tag/算子/排序/引文与单边模式共用。
+        返回 Motif：规则引用（primitive）+ 扁平化实例（每例把路径上
+        各边的 chunk_text 拼接，|| 分隔）+ 匹配总数 + per-hop 统计。
         edge_cap 限制每条边的每节点扩展数，防止高扇出爆炸。
         """
         edges = primitive.graph_pattern.get("edges") or []
         if not edges:
-            return [], 0
+            return Motif(rule=primitive, instances=[], n_total=0,
+                         stats={"structural": 0, "topic_pass": 0, "hops": []})
 
         first = edges[0]
         srcs = [first["src"]] if first.get("src") else first.get("sources", [])
         instances = []
         n_first = 0
+        # per-hop 匹配统计：聚合值（兼容调用方）+ 逐跳明细 hops
+        # （死因定位：死在哪一跳、结构死还是话题死——聚合值分不清
+        # "中间节点无出边"和"有出边但无目标话题"两种死法）
+        hop_stats = [{"structural": 0, "topic_pass": 0} for _ in edges]
+        stats = {"structural": 0, "topic_pass": 0, "hops": hop_stats}
+        # 话题谓词下推：边 i 的谓词变量是 t{i}（_pattern_predicates 的约定），
+        # 扩展每条边时即过滤，cap 只作用于话题相关子集
+        first_preds = self._pushdown_preds(primitive, "t0")
         for src in srcs:
-            for rec in self._edge_records(src, first, edge_cap):
+            for rec in self._edge_records(src, first, edge_cap, first_preds,
+                                          hop_stats[0]):
                 n_first += 1
                 inst = {"_tuple": [rec]}
                 if first.get("dst_var"):
                     inst[first["dst_var"]] = rec["_nbr"]
                 instances.append(inst)
 
-        for edge in edges[1:]:
+        for j, edge in enumerate(edges[1:], 1):
+            preds_j = self._pushdown_preds(primitive, f"t{j}")
             joined = []
             for inst in instances:
                 src_name = inst.get(edge.get("src_var"))
                 if not src_name:
                     continue
-                for rec in self._edge_records(src_name, edge, edge_cap):
+                for rec in self._edge_records(src_name, edge, edge_cap,
+                                              preds_j, hop_stats[j]):
                     ni = dict(inst)
                     ni["_tuple"] = inst["_tuple"] + [rec]
                     if edge.get("dst_var"):
@@ -141,13 +282,21 @@ class Verifier:
             if not instances:
                 break
 
+        stats["structural"] = sum(h["structural"] for h in hop_stats)
+        stats["topic_pass"] = sum(h["topic_pass"] for h in hop_stats)
         n_total = len(instances)
         flats = [self._flatten_motif(inst, edges) for inst in instances[:limit]]
-        return flats, n_total
+        return Motif(rule=primitive, instances=flats, n_total=n_total,
+                     stats=stats)
 
     def _edge_records(self, src: str, spec: Dict[str, Any],
-                      cap: int) -> List[dict]:
-        """单条 motif 边的邻居扩展：关系过滤 + dst_type 软过滤。"""
+                      cap: int, preds: Optional[List[Any]] = None,
+                      stats: Optional[Dict[str, int]] = None) -> List[dict]:
+        """单条 motif 边的邻居扩展：关系过滤 + dst_type 软过滤 +
+        话题谓词下推（preds，在 cap 计数前应用）。
+
+        stats：匹配统计（structural=过了结构过滤的边数，topic_pass=过了
+        话题下推的边数），用于区分"结构没有"与"话题没有"两种零匹配。"""
         rel_filter = spec.get("relationship")
         dst_type = spec.get("dst_type")
         records = []
@@ -155,21 +304,29 @@ class Verifier:
             if rel_filter and rel != rel_filter:
                 continue
             if direction == "in":
-                edge = self.store.get_edge_metadata(nbr_name, src) or {}
+                edge = self.store.get_edge_metadata(nbr_name, src,
+                                                    relation=rel) or {}
                 real_src, real_dst = nbr_name, src
             else:
-                edge = self.store.get_edge_metadata(src, nbr_name) or {}
+                edge = self.store.get_edge_metadata(src, nbr_name,
+                                                    relation=rel) or {}
                 real_src, real_dst = src, nbr_name
             if dst_type:
                 tt = edge.get("target_type")
                 if tt is not None and tt != dst_type:
                     continue
+            if stats is not None:
+                stats["structural"] += 1
             record = dict(edge)
             record["relationship"] = rel
             record["_src"] = real_src
             record["_dst"] = real_dst
             record["_nbr"] = nbr_name
             record["_direction"] = direction
+            if preds and not self._passes_pushdown(record, preds):
+                continue
+            if stats is not None:
+                stats["topic_pass"] += 1
             records.append(record)
             if len(records) >= cap:
                 break
@@ -193,17 +350,18 @@ class Verifier:
         return flat
 
     def match_instances(self, primitive: RulePrimitive,
-                        limit: int = 2000) -> tuple:
-        """图模式匹配：按 graph_pattern 中的关系路径找实例边。
+                        limit: int = 2000) -> Motif:
+        """图模式匹配（单边）：按 graph_pattern 中的关系找实例边 → Motif。
 
         当前骨架支持单关系路径模式：
             {"source": <实体名或 None>, "relationship": <关系名>, "target_type": <可选>}
-        返回 (边属性记录列表, 匹配总数)；列表截断到 limit，
-        总数用于证据覆盖度（coverage）估计。
+        与 match_motif 同返回 Motif（型+例）；实例列表截断到 limit，
+        n_total 是话题相关总体（用于证据覆盖度 coverage 估计）。
         """
         pattern = primitive.graph_pattern
         if not pattern:
-            return [], 0
+            return Motif(rule=primitive, instances=[], n_total=0,
+                         stats={"structural": 0, "topic_pass": 0})
 
         instances = []
         total = 0
@@ -211,22 +369,28 @@ class Verifier:
         relationship = pattern.get("relationship")
         target_type = pattern.get("target_type")
 
+        pd_preds = self._pushdown_preds(primitive, "t")
+        stats = {"structural": 0, "topic_pass": 0}
         candidates = [source] if source else self._find_sources_by_pattern(pattern)
         for src in candidates:
             # get_neighbors 返回 (名称, 关系, 方向) 三元组，方向为 out/in
             for nbr_name, rel, direction in self.store.get_neighbors(src):
                 if relationship and rel != relationship:
                     continue
-                # 快路径：不需要类型过滤且实例已满时，只计数不查元数据
-                if not target_type and len(instances) >= limit:
+                # 快路径：无类型过滤、无话题下推且实例已满时，只计数不查元数据
+                if not target_type and not pd_preds and len(instances) >= limit:
                     total += 1
+                    stats["structural"] += 1
+                    stats["topic_pass"] += 1
                     continue
                 # 元数据按真实边方向查询：入边的实际端点是 (nbr -> src)
                 if direction == "in":
-                    edge = self.store.get_edge_metadata(nbr_name, src) or {}
+                    edge = self.store.get_edge_metadata(nbr_name, src,
+                                                        relation=rel) or {}
                     real_src, real_dst = nbr_name, src
                 else:
-                    edge = self.store.get_edge_metadata(src, nbr_name) or {}
+                    edge = self.store.get_edge_metadata(src, nbr_name,
+                                                        relation=rel) or {}
                     real_src, real_dst = src, nbr_name
                 # target_type 过滤（schema 先验缩窄证据范围）。
                 # 软过滤：边缺类型元数据（None）时保留——当前图 pickle 未回填
@@ -235,16 +399,23 @@ class Verifier:
                     tt = edge.get("target_type")
                     if tt is not None and tt != target_type:
                         continue
-                total += 1
-                if len(instances) >= limit:
-                    continue
+                stats["structural"] += 1
                 record = dict(edge)
                 record["relationship"] = rel
                 record["_src"] = real_src
                 record["_dst"] = real_dst
                 record["_direction"] = direction
+                # 话题谓词下推：先过滤再计数——total 是话题相关总体
+                # （matched=0 从此是诚实的"图里没有"），cap 只截相关子集
+                if pd_preds and not self._passes_pushdown(record, pd_preds):
+                    continue
+                stats["topic_pass"] += 1
+                total += 1
+                if len(instances) >= limit:
+                    continue
                 instances.append(record)
-        return instances, total
+        return Motif(rule=primitive, instances=instances, n_total=total,
+                     stats=stats)
 
     def _find_sources_by_pattern(self, pattern: Dict[str, Any]) -> List[str]:
         """按实体类型找候选源点（骨架：当前仅支持显式 source 列表）。"""
@@ -614,10 +785,12 @@ class Verifier:
                 if tgt_words and not all(w in nbr.lower() for w in tgt_words):
                     continue
                 if direction == "in":
-                    edge = self.store.get_edge_metadata(nbr, node) or {}
+                    edge = self.store.get_edge_metadata(nbr, node,
+                                                        relation=rel) or {}
                     src, dst = nbr, node
                 else:
-                    edge = self.store.get_edge_metadata(node, nbr) or {}
+                    edge = self.store.get_edge_metadata(node, nbr,
+                                                        relation=rel) or {}
                     src, dst = node, nbr
                 loc = edge.get("source_file") or ""
                 page = edge.get("page_id")
@@ -688,6 +861,22 @@ class Verifier:
                 "metric verification needs a ticker (Int 未提取到)")
             return primitive
 
+        # 目标-指标一致性守卫：keywords 与目标现象零内容词重合 = 无根据
+        # 绑定（"financial outcomes from asset sales" 绑 "net investment
+        # income"），数字再真也答非所问——拒绑，诚实 UNKNOWN。
+        # 有金额锚点时放行：值锚定反查路径自带前提词重合挑选。
+        if not scope.get("anchor_values") and \
+                not self._metric_goal_consistent(primitive):
+            primitive.status = CandidateStatus.UNKNOWN
+            primitive.evidence.unknown_reason = (
+                f"metric-goal mismatch: {keywords!r} shares no content "
+                f"words with the goal phenomenon (ungrounded binding, "
+                f"refusing to answer a different question)")
+            if self.debug:
+                print(f"    [Ver] id={primitive.id} metric-goal mismatch: "
+                      f"{keywords!r} vs goal {primitive.premise[:60]!r}")
+            return primitive
+
         picks: List[dict] = []  # 消歧事件（本调用的局部状态，线程安全）
         picker = self._make_picker(primitive, picks)
         if keywords_b and year:
@@ -747,8 +936,9 @@ class Verifier:
             if picks:
                 primitive.evidence.computed = {"disambiguation": list(picks)}
             if self.debug:
-                print(f"    [Ver] id={primitive.id} metric={keywords!r} "
-                      f"{tickers[0]} {years or year} -> None")
+                self._vlog(primitive,
+                           f"id={primitive.id} metric={keywords!r} "
+                           f"{tickers[0]} {years or year} -> None")
             return primitive
         if picks:
             cmp["disambiguation"] = list(picks)
@@ -766,8 +956,10 @@ class Verifier:
                 desc = f"{cmp['value']:,.0f}"
             else:
                 desc = f"{cmp['value_a']:,.0f} / {cmp['value_b']:,.0f}"
-            print(f"    [Ver] id={primitive.id} metric={keywords!r} "
-                  f"{tickers[0]} {years or year} -> {desc} strong={cmp['strong']}")
+            self._vlog(primitive,
+                       f"id={primitive.id} metric={keywords!r} "
+                       f"{tickers[0]} {years or year} -> {desc} "
+                       f"strong={cmp['strong']}")
 
         narrative_failed = (
             cmp.get("narrative_a") is False or cmp.get("narrative_b") is False
@@ -805,6 +997,42 @@ class Verifier:
             primitive.evidence.unknown_reason = (
                 "weak metric evidence (single occurrence, not reproduced)")
         return primitive
+
+    @staticmethod
+    def _stem_overlap(a: str, b: str, min_prefix: int = 5) -> bool:
+        """词干级重合：两词都不短于 min_prefix 且前 min_prefix 字符相同
+        （profit/profitability、invest/investment、sale/sales 归一类）。"""
+        return min(len(a), len(b)) >= min_prefix and a[:min_prefix] == b[:min_prefix]
+
+    def _metric_goal_consistent(self, primitive: RulePrimitive) -> bool:
+        """目标-指标一致性守卫：metric_keywords 必须与目标现象（premise）
+        共享至少一个内容词（精确 / 单复数变体 / 词干重合）。
+
+        答非所问防护：目标 "financial outcomes from asset sales" 绑到
+        "net investment income" 这种零重合绑定是 LLM 的无根据猜测——
+        数字再真也不是答案，拒绑（UNKNOWN，诚实缺失优于错误数值）。"""
+        kw_words: List[str] = []
+        for kw in (primitive.scope.get("metric_keywords"),
+                   primitive.scope.get("metric_keywords_b")):
+            if kw:
+                for w in self._content_words(str(kw)):
+                    kw_words.append(w)
+                    if "-" in w:
+                        kw_words.extend(p for p in w.split("-") if len(p) >= 3)
+        if not kw_words:
+            return True  # 无关键词无从判，放行（调用方已保证主关键词在场）
+        goal_words = set(self._content_words(primitive.premise or ""))
+        for w in list(goal_words):
+            if "-" in w:
+                goal_words.update(p for p in w.split("-") if len(p) >= 3)
+        for k in kw_words:
+            if k in goal_words:
+                return True
+            if any(v in goal_words for v in self._word_variants(k)):
+                return True
+            if any(self._stem_overlap(k, g) for g in goal_words):
+                return True
+        return False
 
     def _premise_context_words(self, primitive: RulePrimitive) -> List[str]:
         """前提里的区分性语境词：剔除指标关键词、ticker、年份、通用词。
@@ -900,7 +1128,12 @@ class Verifier:
             ticker=info["ticker"], year=info["year"],
             clusters="\n".join(lines))
         try:
-            resp = self.llm.chat([{"role": "user", "content": prompt}])
+            # 判断类调用：强制开思考（全局关思考是为结构化抽取防 content
+            # 被思考 token 挤空；消歧是多选一判断，实测关思考会保守化——
+            # 5/5 判 none，开思考能稳定选对簇）
+            resp = self.llm.chat([{"role": "user", "content": prompt}],
+                                 disable_thinking=False,
+                                 timeout=40.0)  # 尾延迟封顶，超时自动关思考重试
         except Exception as e:
             print(f"    [Ver] disambiguation LLM failed: {e}, fallback to voting")
             return None
@@ -1115,6 +1348,13 @@ class Verifier:
             "evidence": self.metric_store.evidence_of(positions),
         }
 
+    def _vlog(self, primitive: RulePrimitive, msg: str) -> None:
+        """Ver 调试打印统一入口：带 goal 前缀（[G3] [Ver] ...），
+        目标级并行下每行可归因到子目标。"""
+        gid = getattr(primitive, "gid", None)
+        pfx = f"[{gid}] " if gid else ""
+        print(f"    {pfx}[Ver] {msg}", flush=True)
+
     def _rank_instances(self, instances: List[dict]) -> List[dict]:
         """第二道关（存在性筛选）：匹配实例按与前提/目标的相关性排序。
 
@@ -1129,6 +1369,127 @@ class Verifier:
             return (both, prem, hits)
 
         return sorted(instances, key=key, reverse=True)
+
+    def _audit_expressed(self, primitive: RulePrimitive) -> Optional[str]:
+        """第三道关（证据语义审计）：top 证据是否真表达了规则断言。
+
+        词法打标只数词不读意：泛风险段同时撞中前提词和目标词即被误判
+        成立（实测：'评级要求→负面影响→资产出售收入'的引证是分红/气候
+        段）。LLM 复核 top-3 实例（锚定窗口摘录）；明确判否返回降级
+        原因；无文本实例 / LLM 不可用 / 审计故障不拦截（返回 None，
+        保持原判）——审计是复核岗，不在岗不放水也不误杀。"""
+        if self.llm is None:
+            return None
+        texts = []
+        for inst in (primitive.evidence.support_instances or [])[:3]:
+            t = inst.get("chunk_text") or inst.get("sentence")
+            if t:
+                texts.append(str(t))
+        if not texts:
+            return None
+        words = [v for w in (self._content_words(primitive.premise)
+                             + self._content_words(str(primitive.target or "")))
+                 for v in self._word_variants(w)]
+        rendered = []
+        for i, t in enumerate(texts, 1):
+            win = _anchor_window(t, words, 400) if len(t) > 400 else t
+            rendered.append(f'[{i}] "{win}"')
+        prompt = _AUDIT_PROMPT.format(
+            premise=primitive.premise, target=primitive.target or "",
+            passages="\n".join(rendered))
+        try:
+            # 判断类调用：开思考
+            resp = self.llm.chat([{"role": "user", "content": prompt}],
+                                 disable_thinking=False,
+                                 timeout=40.0)  # 尾延迟封顶，超时自动关思考重试
+            m = re.search(r"\{.*\}", resp, re.S)
+            data = json.loads(m.group(0)) if m else {}
+            expressed = data.get("expressed")
+            reason = str(data.get("reason") or "").strip()
+        except Exception:
+            return None
+        if expressed is False:
+            base = "evidence audit: top instances do not express the asserted relation"
+            return f"{base} ({reason[:120]})" if reason else base
+        return None
+
+    def _repair_direction_form(self, primitive: RulePrimitive) -> None:
+        """方向假设的形式修复（p₀ 是结论位，方向词只能在那里）。
+
+        缺陷 A（结论退化，"形同虚设"）：p₀ 是类型谓词（t?.target_type=...）
+        或话题谓词（t?.target≈...），而方向关系被钉死在 X 谓词或模式边里
+        ——规则不可证伪：类型检查当结论，方向在构造时就假定成立。修复：
+        方向挪回 p₀（t_k.relationship = <方向>），话题型 p₀ 并入 X（去重），
+        X 与模式边中的方向约束移除。
+        缺陷 B（多边循环预过滤）：p₀ 测方向关系，模式边按同关系过滤——
+        匹配域全是同向边，置信度恒 1。修复：放开模式边的关系约束。
+        修复全程记 evidence.repair_note（可审计）。
+        """
+        yp = primitive.y_predicate
+        if yp is None:
+            return
+        edges = primitive.graph_pattern.get("edges") or []
+
+        def _x_direction() -> Optional[Predicate]:
+            for p in primitive.x_predicates:
+                if (p.attr == "relationship" and p.kind == "eq_const"
+                        and self._norm(p.const) in _DIRECTION_REL):
+                    return p
+            return None
+
+        def _edge_direction() -> Optional[dict]:
+            for e in edges:
+                if self._norm(e.get("relationship")) in _DIRECTION_REL:
+                    return e
+            return None
+
+        notes: List[str] = []
+
+        # ---- 缺陷 A：结论退化 ----
+        if yp.attr in ("target_type", "entity_type", "target"):
+            x_dir = _x_direction()
+            e_dir = _edge_direction()
+            if x_dir is not None or e_dir is not None:
+                if x_dir is not None:
+                    direction = self._norm(x_dir.const)
+                    var = x_dir.var
+                    primitive.x_predicates.remove(x_dir)
+                else:
+                    direction = self._norm(e_dir.get("relationship"))
+                    # 边 i ↔ 元组变量 t{i}（_pattern_predicates 的约定）
+                    var = f"t{edges.index(e_dir)}"
+                # 话题型 p₀（t?.target ≈ ...）是题群选择器，并入 X（去重）
+                if yp.attr == "target":
+                    dup = any(p.attr == "target" and p.var == yp.var
+                              and str(p.const) == str(yp.const)
+                              for p in primitive.x_predicates)
+                    if not dup:
+                        primitive.x_predicates.append(yp)
+                        notes.append(f"topic {yp.fol()} moved into X")
+                for e in edges:
+                    if self._norm(e.get("relationship")) == direction:
+                        e.pop("relationship", None)
+                primitive.y_predicate = Predicate(
+                    kind="eq_const", var=var, attr="relationship",
+                    const=direction)
+                notes.append(
+                    f"degenerate consequent {yp.fol()} replaced: direction "
+                    f"{var}.relationship = '{direction}' moved back to p₀")
+                yp = primitive.y_predicate
+
+        # ---- 缺陷 B：p₀ 测方向，模式边同关系预过滤 ----
+        if yp.attr == "relationship" and self._norm(yp.const) in _DIRECTION_REL:
+            for e in edges:
+                if self._norm(e.get("relationship")) == self._norm(yp.const):
+                    e.pop("relationship", None)
+                    notes.append(
+                        f"anti-circularity: edge relationship "
+                        f"{yp.const!r} freed (p₀ tests direction)")
+
+        if notes:
+            primitive.evidence.repair_note = "; ".join(notes)
+            print(f"    [Ver] form repair id={primitive.id}: "
+                  f"{primitive.evidence.repair_note}", flush=True)
 
     def _verify_graph(self, primitive: RulePrimitive) -> RulePrimitive:
         """图模式核查：匹配 → 打标 → 计算 → 判定 → 回填证据与状态。
@@ -1145,6 +1506,10 @@ class Verifier:
             erel = edge.get("relationship")
             if erel and self.graph_meta is not None:
                 edge["relationship"] = self.graph_meta.canonicalize_relation(erel)
+        # 方向假设的形式修复：结论退化（p₀ 是类型/话题谓词而方向词被钉死在
+        # X 或模式边里——不可证伪，"形同虚设"）则把方向词挪回 p₀；
+        # 多边模式的循环预过滤也在这里放开（单边情形见下方既有防护）。
+        self._repair_direction_form(primitive)
         # 循环论证防护（Fan et al. §3：p₀ 不得出现在 X 中，也不得被模式
         # 预绑定）：p₀ 测方向关系时若模式已按该关系过滤，匹配域全是同向边，
         # 置信度恒为 1，验证失去意义——放宽模式，让 X 谓词来选题群。
@@ -1158,14 +1523,57 @@ class Verifier:
                 print(f"    [Ver] anti-circularity: pattern relationship "
                       f"{pat_rel!r} dropped (p0 tests direction)")
         if primitive.graph_pattern.get("edges"):
-            instances, n_total = self.match_motif(primitive)
+            motif = self.match_motif(primitive)
         else:
-            instances, n_total = self.match_instances(primitive)
+            motif = self.match_instances(primitive)
+        # motif（型+例）回填给规则基元：规则与它的匹配从此绑在一起
+        primitive.motif = motif
+        instances, n_total, mstats = (motif.instances, motif.n_total,
+                                      motif.stats)
         operator = get_operator(primitive.operator)
 
         if not instances:
-            # KG 不完备：匹配不到不等于反例，判 UNKNOWN
+            # KG 不完备：匹配不到不等于反例，判 UNKNOWN。
+            # per-hop 死因定位（revision 反馈据此选路）：
+            # 结构零 = 绑定/抽取问题（换绑定）；hop0 话题零 = 机制不在
+            # 图边（换话题词或 chunk 载体）；hop i>0 话题零 = 中间节点有
+            # 出边但无一条指向目标话题（目标节点可能根本不在图里——换
+            # chunk 载体）；中间跳结构零 = schema 级死胡同（换路径）。
             reason = "no instances matched in KG (check source/relationship binding)"
+            hops = mstats.get("hops")
+            if hops and mstats.get("structural"):
+                detail = "; ".join(
+                    f"hop{i}: {h['structural']} structural/"
+                    f"{h['topic_pass']} topic"
+                    for i, h in enumerate(hops))
+                zi = next((i for i, h in enumerate(hops)
+                           if h["structural"] and not h["topic_pass"]), None)
+                if zi == 0:
+                    reason = (f"no instances after topic pushdown: "
+                              f"{hops[0]['structural']} structural matches, "
+                              f"0 pass topic predicates "
+                              f"(mechanism not in graph edges) [{detail}]")
+                elif zi is not None:
+                    reason = (f"hop{zi} has {hops[zi]['structural']} "
+                              f"out-edges but none on the target topic "
+                              f"(the specific target node may not exist in "
+                              f"the KG — switch to chunk carrier) [{detail}]")
+                else:
+                    dead = next((i for i, h in enumerate(hops)
+                                 if i > 0 and not h["structural"]), None)
+                    if dead is not None:
+                        reason = (f"chain broken at hop{dead}: intermediate "
+                                  f"nodes have no outgoing edges at all "
+                                  f"(schema-level dead end) [{detail}]")
+                    else:
+                        reason = (f"pattern unmatched [{detail}] "
+                                  f"(reroute path or switch to chunk carrier)")
+            elif mstats.get("structural"):
+                # 单边（match_instances）：结构有而话题零
+                reason = (f"no instances after topic pushdown: "
+                          f"{mstats['structural']} structural matches, "
+                          f"0 pass topic predicates "
+                          f"(mechanism not in graph edges)")
             if (rel and self.graph_meta is not None
                     and not self.graph_meta.relation_known(rel)):
                 reason = f"relationship {rel!r} not in KG schema"
@@ -1173,7 +1581,8 @@ class Verifier:
             primitive.status = CandidateStatus.UNKNOWN
             if self.debug:
                 print(f"    [Ver] id={primitive.id} op={primitive.operator} "
-                      f"matched=0 -> UNKNOWN")
+                      f"matched=0 (structural={mstats.get('structural')}, "
+                      f"topic_pass={mstats.get('topic_pass')}) -> UNKNOWN")
             return primitive
 
         # 证据覆盖度 = 实际参与打标的实例 / 模式匹配总数
@@ -1195,6 +1604,12 @@ class Verifier:
 
         if operator.holds(result, primitive.validity):
             primitive.status = CandidateStatus.SUPPORTED
+            # 第三道关（证据语义审计）：词法打标只数词不读意，LLM 复核
+            # top 证据是否真表达了断言；明确判否才降级（审计不可用不拦）
+            veto = self._audit_expressed(primitive)
+            if veto:
+                primitive.status = CandidateStatus.UNKNOWN
+                primitive.evidence.unknown_reason = veto
         elif self._has_counterexample(instances, primitive):
             primitive.status = CandidateStatus.REFUTED
             primitive.evidence.counterexamples = self._counterexamples(instances, primitive)[:10]
@@ -1219,9 +1634,10 @@ class Verifier:
                           else "counterexamples found"
                           if primitive.status == CandidateStatus.REFUTED
                           else "-"))
-            print(f"    [Ver] id={primitive.id} op={primitive.operator} "
-                  f"matched={len(instances)}/{n_total} result={result.value} "
-                  f"-> {primitive.status.value} ({suffix})")
+            self._vlog(primitive,
+                       f"id={primitive.id} op={primitive.operator} "
+                       f"matched={len(instances)}/{n_total} result={result.value} "
+                       f"-> {primitive.status.value} ({suffix})")
         return primitive
 
     def _has_counterexample(self, instances: List[dict], primitive: RulePrimitive) -> bool:

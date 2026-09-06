@@ -92,3 +92,8 @@ edge_attrs = build_edge_attributes(df, name_to_id, csr)
 ```
 
 注意：MatrixGraph 的 CSR 是简单图，转换时会对 `(entity, target)` 去重。
+拓扑只留一条边，但**边属性保全所有关系**（20.6% 的节点对是多关系的）：
+首条关系为主列，其余关系按对齐的 `alt_relations` / `alt_chunk_texts` /
+`alt_years` / `alt_source_files` / `alt_page_ids` 列表列存储；
+`get_neighbors` 按关系逐条展开，`get_edge_metadata(e, t, relation=r)`
+返回该关系自己的记录。

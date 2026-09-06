@@ -96,6 +96,7 @@ def main() -> None:
         api_key=generation_cfg.get("api_key"),
         temperature=0.0,
         max_tokens=512,  # 推理模型需要 token 预算，16 会导致空回复
+        disable_thinking=generation_cfg.get("disable_thinking", False),
     )
 
     all_results = []

@@ -82,8 +82,10 @@ confidence = |X ∧ p₀| / |X|（CorrelateOperator 原生实现此定义）。
 2. **求值查询（存在性/事实断言）**：ψ = Q[x̄](X)——**只有 X，没有 p₀**。
    答案不是"规则成立与否"，而是**满足 X 的赋值 h 本身**：
    h(m).value 是数值（numeric_lookup/comparison 查指标表
-   M(ticker, metric, year, value, unit)）、h(t).target 是实体
-   （fact_lookup）、命中记录本身是存在性确认（existential）。
+   M(ticker, metric, year, value, unit)；指标表落空时回退 **C 通道**——
+   chunk 词法锁定 + 金额抽取 + LLM 仲裁的叙述数值，confidence 0.8 档）、
+   h(t).target 是实体（fact_lookup）、命中记录本身是存在性确认
+   （existential）。
    X 必要且充分。例：
 
    ```
@@ -220,11 +222,12 @@ Ctrl_B[Int → Plan → {Ret ∪ (Ind → Ver)}* → Syn]
 |---|---|---|
 | Int | `planner.py` | **规范化（仅）**：LLM + 数据边界（年份/ticker 范围，来自 `kg/schema.py` 的 GraphMeta）——意图对齐（analysis_type/Y）+ 符号接地（objects/tickers/时间窗/约束），不拆分 |
 | Plan | `planner.py` | **子问题拆分**（X/Y 槽位 + depends_on，见 §3.4）+ 子目标分解：type（retrievable/derivable）+ kind（anchor/numeric_lookup/comparison/association），association 再分 scope（existential 单点事实 / general 泛化规则）；数值目标附 metric_keywords/year（**逐字抄自指标词表** `metrics/glossary.py`，按问题相关性过滤注入）；KG schema 摘要（节点标签 + motif 榜）同步注入 |
-| Ret | 复用现有 | chunk 向量检索（**按子目标文本调用**）+ CSR 图遍历 + 边属性（事实证据） |
-| Ind | `constructor.py` | LLM 围绕 Y 提出候选 X（先验引导 = 实体邻边 hints + 全图 motif 菜单），封装为规则基元；支持单关系模式与**多边 motif**（带变量路径，如 subject_to→req→negatively_impacts）；`target_type`/`dst_type` 可缩窄证据范围 |
-| Ver | `verifier.py` + `operators.py` | 基元编译为图查询 + 算子计算；**motif 连接匹配**（多变量路径 join，实例跨边拼接取证）；**两道关**：①规则审判（support/confidence 阈值 + 反例，reject 即弃）②存在性筛选（实例按相关性排序取 top-k 作证）；关系名经 GraphMeta 归一化；数值核查：**多簇 LLM 消歧** + 四道护栏：strong / scale / narrative / **evidence context** |
-| Syn | `synthesizer.py` | 仅用 SUPPORTED 基元**按子目标分组**组织答案，无结论的子目标显式标注无证据；规则（按可信等级陈述）+ 最相关实例引文（chunk 原文 + 出处）共同进 prompt |
-| Ctrl_B | `controller.py` | **按子目标三路分派**：anchor 只做实体/时期绑定不进管线；数值目标直达 Ver（跳过 Ind）；existential 关联进 Ret + **存在性核验**（LLM 对引文做直接确认，一条即成立，否则 UNKNOWN）；general 关联进 Ind→Ver；`action_search` 进处方型行动集搜索；`forecast` 进回测外推；`fact_lookup` 进图元素直查；预算 + 终止 |
+| Ptr | `pointer.py` | **X/Y 查询指针**（Plan 之后、执行之前，按子问题一次，**纯数据探查无 LLM**）：X/Y 短语 → 锚点存在性 + 话题关键词 + 年份→来源文件约束（GraphMeta 边界校验）+ 锚邻边真实话题节点/候选关系 + 指标表真实指标名（行数/年份覆盖）+ 存储路由裁决（graph/metrics/chunks）；产物进 console [Ptr]、trace plan.subquestions[i].pointers（前端）、Ind 的 QUERY POINTERS 段（gar_form §4b：常量只能取自指针/GROUNDING） |
+| Ret | 复用现有 | chunk 向量检索（**按子目标文本调用**；**公司词面后缀**——查询无公司名时 ticker 后缀进查询，防跨公司模板区饥饿；**问句目标改用所属子问题的 X/Y 名词短语检索**，`_xy_facts`）+ **词法锁定扫描**（`lexical_scan`：短语组 AND 全量扫公司 chunk，数值/专名锚点用，向量 top-k 的互补通道）+ CSR 图遍历 + 边属性（事实证据） |
+| Ind | `constructor.py` | LLM 围绕 Y 提出候选 X（先验引导 = 实体邻边 hints + 全图 motif 菜单 + **meta graph 类型路径菜单**：锚定类型对之间真实存在的 1-hop 关系 / 2-hop 链 / 死胡同，来自 `outputs/graph_schema.json` 全量 motif 索引，`GraphMeta.type_path_menu` 路由 + **实例接地 GROUNDING**：话题词→锚实体邻边真实节点名，无节点话题显式标注走 chunk 载体，`_topic_grounding`），封装为规则基元；支持单关系模式与**多边 motif**（带变量路径，如 subject_to→req→negatively_impacts）；`target_type`/`dst_type` 可缩窄证据范围 |
+| Ver | `verifier.py` + `operators.py` | 基元编译为图查询 + 算子计算；**motif 连接匹配**（多变量路径 join，实例跨边拼接取证，**per-hop 匹配统计**精确定位死因：绑定零/hop0 话题零/hopN 话题零=目标无节点/中间跳结构零=schema 死胡同）；**三道关**：①规则审判（support/confidence 阈值 + 反例，reject 即弃）②存在性筛选（实例按相关性排序取 top-k 作证）③**证据语义审计**（`_audit_expressed`：词法打标只数词不读意，SUPPORTED 规则的 top-3 证据由 LLM 复核是否真表达断言，明确判否降 UNKNOWN，审计器故障不拦截）；关系名经 GraphMeta 归一化；数值核查：**多簇 LLM 消歧** + 五道护栏：**metric-goal 一致性**（keywords 与目标现象零内容词重合则拒绑，治答非所问）/ strong / scale / narrative / **evidence context**；图外兜底三通道：**C 通道**（数值：词法锁定+金额抽取+LLM 仲裁，0.8 档）、**B 通道**（机制：共现 chunk+LLM 机制判定，0.5 档 interpretive）与 **B2 通道**（跨 chunk 推断桥：单段无显式机制时，X/Y 双侧各自词法锁定独立证据 + LLM 判定能否搭有依据的影响链，桥显式标推断，0.4 档，LLM 可拒搭）；证据摘录一律**关键词锚定窗口**（`_anchor_window`，锚词覆盖最多者居中，替代头截断——chunk 中部决定性内容不再被切掉） |
+| Syn | `synthesizer.py` | 仅用 SUPPORTED 基元**按子目标分组**组织答案；规则（按可信等级陈述）+ 最相关实例引文（chunk 原文 + 出处）共同进 prompt；**证据池复用**：Ret 在各子目标检索的事实（跨目标去重）作为 UNVERIFIED 上下文一并进 prompt——**Syn 不重新检索**，开放型/关系型部分的 interpretive 组装（"falls within the scope of" 级措辞）从池中取料；**三级回答协议**（验证是信任分级不是输出闸门）：每子目标节打标签 [VERIFIED]（按等级陈述）/ [UNVERIFIED — retrieval-based]（必须基于检索上下文给信息性回答，标签明示非验证）/ [NO EVIDENCE]（两者皆无才拒绝）；**输出结构契约**：正文（逐子目标小节）+ 固定 `## SUMMARY` 收尾段（2-4 句直接回答，每部分标 verified/retrieval-based，machine-read），`split_summary` 切分为 trace 的 `answer_body`/`answer_summary`（`answer_text` 全文保留），前端总结高亮 + 正文折叠 |
+| Ctrl_B | `controller.py` | **按子目标三路分派**：anchor 只做实体/时期绑定不进管线（**正名规则**：与任一子问题 X/Y 槽位内容词重叠 ≥0.5 的"anchor"实为待求内容，确定性降级为 existential 走检索）；数值目标直达 Ver（跳过 Ind）；existential 关联进 Ret + **存在性核验**（LLM 对引文做直接确认，一条即成立，否则 UNKNOWN）；general 关联进 Ind→Ver；`action_search` 进处方型行动集搜索；`forecast` 进回测外推；`fact_lookup` 进图元素直查；预算 + 终止 |
 
 ### 事实型通道（fact_lookup）
 
@@ -279,10 +282,21 @@ Syn  → "收入下降与渠道A转化率下降相关，指标分解显示其解
 src/graphrag/
 ├── agq/                    # 新增：AGQ 框架
 │   ├── types.py            #   AnalysisType / Confidence / TypedAnswer / CandidateStatus
-│   ├── primitive.py        #   RulePrimitive（分析规则基元）
+│   ├── primitive.py        #   RulePrimitive（分析规则基元）+ Motif（一等对象：
+│   │                       #     规则"型" + 匹配实例"例" 的绑定体）+ 形式层 helper
+│   │                       #     （declarative_core / claim_x_predicates：ψ 求值
+│   │                       #      查询的最小 X，问句原文永远不是合法前提）
 │   ├── operators.py        #   分析算子（聚合/比较/相关/贡献…）
 │   ├── planner.py          #   Int + Plan
-│   ├── constructor.py      #   Ind：候选基元构造
+│   ├── pointer.py          #   Ptr：X/Y 查询指针（短语→锚点/节点/关系/指标/年份
+│   │                       #     约束/存储路由，纯数据探查；日志+trace+Ind 三处消费）
+│   ├── constructor.py      #   Ind：候选基元构造（形式定义注入 skills/gar_form.md）
+│   ├── rulestore.py        #   规则资产库：验证过的 GAR = 企业数字 AI 资产
+│   │                       #     （正资产注入 Ind 先验，负资产剔除死路候选；
+│   │                       #      指纹合并记成色 n_verified，kg_version 降权）
+│   ├── skills/             #   LLM skill packs：gar_form.md（规则形式权威：
+│   │                       #     literal 五形态 / φ·ψ 两形 / X 合法性清单）+
+│   │                       #     financial_analyst.md（机制链模板 + 财报短语手册）
 │   ├── verifier.py         #   Ver：图上核查 + 指标数值核查 + 行动集效应估计 + 三值判定 + 修正约束
 │   ├── actions.py          #   ActionSetBuilder：处方型行动集搜索（秩效应估计）
 │   ├── forecast.py         #   预测方法 + 滚动回测（时间隔离，median APE 门槛）

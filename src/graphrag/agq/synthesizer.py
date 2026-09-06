@@ -4,11 +4,37 @@
 组织为自然语言回答，**不改变其可信等级**——只有关联证据时表述为
 "相关"，不表述为"导致"。
 """
-from typing import List, Optional
+import re
+from typing import List, Optional, Tuple
 
 from graphrag.agq.primitive import RulePrimitive
 from graphrag.agq.types import AnalysisType, Confidence, TypedAnswer
+from graphrag.agq.verifier import Verifier, _anchor_window
 from graphrag.generation.llm_client import LLMClient
+
+
+def _quote_words(text: str) -> List[str]:
+    """引文锚定窗口的锚词：内容词 + 词形变体。"""
+    return [v for w in Verifier._content_words(text or "")
+            for v in Verifier._word_variants(w)]
+
+# ---- Syn 输出契约 ----
+# LLM 全文 = 逐子目标正文 + 固定标记的收尾段。前端/报告按标记切分，
+# "最终答案"不再随 LLM 自由发挥的标题漂移（Summary / Overall synthesis）。
+SUMMARY_MARKER = "## SUMMARY"
+_SUMMARY_RE = re.compile(r"(?im)^\s*#{1,4}\s*summary\b[^\n]*$")
+
+
+def split_summary(text: str) -> Tuple[str, Optional[str]]:
+    """把 Syn 全文切成 (body, summary)；无标记段时 summary=None。
+
+    正文与总结都可能是空串/None——调用方按 None 回退到全文展示。"""
+    m = _SUMMARY_RE.search(text or "")
+    if not m:
+        return (text or ""), None
+    body = (text[:m.start()] or "").rstrip()
+    summary = (text[m.end():] or "").strip() or None
+    return body, summary
 
 SYN_PROMPT = """You are synthesizing an analytical answer. The question was decomposed into
 sub-goals; verified conclusions are grouped below by sub-goal. Each verified RULE
@@ -16,23 +42,45 @@ sub-goals; verified conclusions are grouped below by sub-goal. Each verified RUL
 evidence instances — the most relevant concrete records matching that rule.
 
 Rules:
-- Address each sub-goal in turn. If a sub-goal has no verified conclusion,
-  explicitly say that this part could not be answered from the available evidence.
+- Address each sub-goal in turn under a THREE-TIER protocol, and start
+  every sub-goal section with exactly one status tag line:
+  * [VERIFIED] — verified conclusions are given (lines marked
+    [supported/...]): state them at exactly their confidence level.
+    A sub-goal with a [supported/...] line IS verified — you MUST tag
+    it [VERIFIED]; never demote or contradict it from your own reading
+    of the quotes.
+  * [UNVERIFIED — retrieval-based] — no verified conclusion, but
+    retrieved context is quoted: DO give the best informational answer
+    the retrieved context supports (summarize what the filings say,
+    with attribution). An honest labeled answer is far more useful than
+    a bare refusal — but never present any of it as verified.
+  * [NO EVIDENCE] — neither conclusions nor retrieved context: say
+    plainly that no relevant evidence was found.
 - Lines quoted with "~" are RETRIEVED CONTEXT (UNVERIFIED): you may summarize
   what they say with attribution (e.g. "the filing excerpt states..."),
   but never present them as verified conclusions.
-- Lines under "Graph neighborhood" are k-hop structural context around the
-  question's entities (also UNVERIFIED): they show which relations exist.
-- You MAY connect verified conclusions with retrieved/neighborhood context to
-  address relational or open-ended parts (e.g. "how does X relate to Y") —
-  phrase every such link as INTERPRETIVE ("falls within the scope of",
-  "is consistent with", "suggests"), attribute it to the quoted evidence,
-  and never state causation or mechanisms absent from the evidence.
+- Lines under "Retrieved evidence pool" were gathered by Ret while working on
+  the sub-goals (also UNVERIFIED): chunk excerpts and graph edges related to
+  the question. No new retrieval happens at synthesis time.
+- For relational or open-ended parts (e.g. "how does X relate to Y"):
+  connect verified conclusions with retrieved context when possible;
+  if there is no verified conclusion, still give an interpretive
+  informational answer from the retrieved context — phrase every such
+  link as INTERPRETIVE ("falls within the scope of", "is consistent
+  with", "suggests"), attribute it to the quoted evidence, tag the
+  section [UNVERIFIED — retrieval-based], and never state causation or
+  mechanisms absent from the evidence.
 - Ground the answer in BOTH the rule and its quoted evidence; do NOT invent
   facts, numbers, or events that appear in neither.
 - State conclusions at exactly the strength of their confidence level:
   reproducible → state as fact; contributory → "contributes to"; associative → "is associated with";
   NEVER claim causation unless confidence is causal.
+- COMPARISON DIRECTION comes ONLY from the computed diff sign (the
+  (INCREASE/DECREASE, x%) annotation), NEVER from the question's wording.
+  If the question presupposes an "increase"/"growth" but the computed diff
+  is negative, the verified answer is a DECREASE: state the decrease plainly
+  and explicitly note it contradicts the question's framing. Same for a
+  "decrease"/"decline" question with a positive diff.
 - Prescriptive results (action candidates from historical data): present them as
   candidates associated with improvement in the target metric — never as
   guaranteed causes or certain outcomes.
@@ -41,12 +89,21 @@ Rules:
   error range is not a verified conclusion.
 - Cite evidence locations when possible.
 
+Output structure (MANDATORY):
+- One section per sub-goal, headed "**Sub-goal N: <short title>**",
+  with its status tag line immediately below the heading.
+- The final section MUST start with the exact marker line "## SUMMARY"
+  (alone on its own line), followed by 2-4 sentences answering the
+  original question directly. Never omit it, never rename it — it is the
+  machine-read final answer. In the SUMMARY, mark each part as verified
+  or retrieval-based (e.g. "(verified)" / "(retrieval-based, unverified)").
+
 Question: {query}
 
 Sub-goal results:
 {verified}
 
-Write a concise answer."""
+Write a concise answer following the mandatory output structure."""
 
 
 class Synthesizer:
@@ -61,9 +118,8 @@ class Synthesizer:
         analysis_type: AnalysisType,
         supported: List[RulePrimitive],
         ret_facts: Optional[List[dict]] = None,
-        graph_context: Optional[List[dict]] = None,
     ) -> TypedAnswer:
-        """由已验证基元 + 检索事实 + 图邻域上下文组织类型化答案。"""
+        """由已验证基元 + Ret 证据池（过程中检索事实的跨目标去重并集）组织类型化答案。"""
         confidence = max(
             (self._confidence_rank(p) for p in supported), default=0
         )
@@ -71,7 +127,7 @@ class Synthesizer:
             analysis_type=analysis_type,
             conclusion=[p.premise for p in supported],
             evidence=([p.evidence.to_dict() for p in supported]
-                      + (ret_facts or []) + (graph_context or [])),
+                      + (ret_facts or [])),
             process=[p.to_dict() for p in supported],
             confidence=Confidence(self._rank_to_confidence(confidence)),
         )
@@ -80,19 +136,21 @@ class Synthesizer:
     def render_text(self, query: str, answer: TypedAnswer,
                     goals: Optional[List[dict]] = None,
                     goal_facts: Optional[dict] = None,
-                    graph_context: Optional[List[dict]] = None) -> str:
+                    pool: Optional[List[dict]] = None) -> str:
         """把类型化答案渲染为自然语言（可选，需 LLM）。
 
         goals（Plan 的子目标列表）给定后按子目标分组渲染；
         无结论的子目标显式标注"该部分无证据"。
         goal_facts：{子目标文本: Ret 检索事实}，无已验证结论的子目标
         若检索到了事实，作为"未验证检索上下文"附在块中（标注不可当结论）。
-        graph_context：query-aware k-hop 图邻域（全局结构上下文），
-        供 LLM 在 interpretive 标注下做关系型/开放型组装。"""
+        pool：Ret 证据池（各子目标检索事实的跨目标去重并集）——
+        Syn 不重新检索，开放型/关系型部分的 interpretive 组装从池中取料。"""
         verified = self._grouped_block(answer, goals, goal_facts)
-        nbr = self._neighborhood_block(graph_context or [])
-        if nbr:
-            verified = (verified + "\n\n" + nbr) if verified.strip() else nbr
+        pool_block = self._pool_block(pool or [],
+                                      anchor_words=_quote_words(query))
+        if pool_block:
+            verified = (verified + "\n\n" + pool_block) if verified.strip() \
+                else pool_block
         if self.llm is None or not verified.strip():
             return self._render_fallback(answer, goals)
         prompt = SYN_PROMPT.format(query=query, verified=verified)
@@ -102,29 +160,16 @@ class Synthesizer:
             return self._render_fallback(answer, goals)
 
     @staticmethod
-    def _neighborhood_block(facts: List[dict], limit: int = 12) -> str:
-        """k-hop 图邻域的 prompt 渲染：关系式 + 边证据句 + 出处。"""
-        lines = []
-        for f in facts[:limit]:
-            t = f.get("triplet") or {}
-            ent, tgt = t.get("entity"), t.get("target")
-            rel = t.get("relationship") or t.get("relation")
-            if not (ent and rel and tgt):
-                continue
-            line = f"  ~ ({ent})-[{rel}]->({tgt})"
-            meta = t.get("metadata") or {}
-            txt = meta.get("chunk_text")
-            if txt:
-                line += f' :: "{str(txt)[:160]}"'
-            src = meta.get("source_file")
-            page = meta.get("page_id")
-            if src:
-                line += f" ({src}#p{page})" if page is not None else f" ({src})"
-            lines.append(line)
+    def _pool_block(facts: List[dict], limit: int = 10,
+                    anchor_words: Optional[List[str]] = None) -> str:
+        """Ret 证据池的 prompt 渲染：chunk 引文 + 图三元组，统一标注
+        UNVERIFIED（复用 Ret 产出，Syn 阶段不做新检索）。"""
+        lines = Synthesizer._retrieved_quotes(facts, limit=limit,
+                                              anchor_words=anchor_words)
         if not lines:
             return ""
-        return ("Graph neighborhood (k-hop around question entities, "
-                "UNVERIFIED structural context):\n" + "\n".join(lines))
+        return ("Retrieved evidence pool (gathered by Ret during the run, "
+                "UNVERIFIED context):\n" + "\n".join(lines))
 
     def _grouped_block(self, answer: TypedAnswer,
                        goals: Optional[List[dict]],
@@ -159,7 +204,8 @@ class Synthesizer:
                 blocks.append(f"Sub-goal: {gtext}\n" + "\n".join(lines))
             else:
                 retrieved = self._retrieved_quotes(
-                    (goal_facts or {}).get(gtext) or [])
+                    (goal_facts or {}).get(gtext) or [],
+                    anchor_words=_quote_words(gtext))
                 if retrieved:
                     blocks.append(f"Sub-goal: {gtext}\n"
                                   "- (no verified conclusion; retrieved context "
@@ -175,8 +221,13 @@ class Synthesizer:
         return "\n\n".join(blocks)
 
     @staticmethod
-    def _retrieved_quotes(facts: List[dict], limit: int = 3) -> List[str]:
-        """Ret 检索事实的引文渲染（向量 chunk 为主，图三元组简写）。"""
+    def _retrieved_quotes(facts: List[dict], limit: int = 3,
+                          anchor_words: Optional[List[str]] = None) -> List[str]:
+        """Ret 检索事实的引文渲染（向量 chunk 为主，图三元组简写）。
+
+        引文用关键词锚定窗口（600 字，锚词覆盖最多处居中）而非头截断：
+        决定性内容常在 chunk 中部（如"评级触发→抵押品"段落在页脚
+        1200 字开外），头 220 字注定错过。"""
         quotes = []
         for f in facts[:limit]:
             if f.get("source") == "vector":
@@ -187,7 +238,9 @@ class Synthesizer:
                 src = chunk.get("source_file") or ""
                 page = chunk.get("page_id")
                 loc = f"{src}#p{page}" if src and page is not None else str(src)
-                quote = f'  ~ "{str(text)[:220]}"'
+                win = (_anchor_window(str(text), anchor_words, 600)
+                       if anchor_words else str(text)[:220])
+                quote = f'  ~ "{win}"'
                 if loc:
                     quote += f" ({loc})"
                 quotes.append(quote)
@@ -201,8 +254,15 @@ class Synthesizer:
 
     @staticmethod
     def _evidence_quotes(p: dict, limit: int = 2) -> List[str]:
-        """从基元证据轨迹取最相关的实例引文（已在 Ver 按相关性排序）。"""
+        """从基元证据轨迹取最相关实例的引文（已在 Ver 按相关性排序）。
+
+        引文用 premise 内容词的锚定窗口（600 字）而非头截断：长 chunk
+        常在同页先讲别的交易/主题，头 200 字是"邻近噪声"——Syn 读到
+        与结论无关的证词会合理推翻已验证标签（AIG 题实证：验证过了
+        "sold Validus Re"，证词头截断却显示同页 AIG Life 段，答案被
+        写成"无证据"）。"""
         instances = (p.get("evidence") or {}).get("support_instances") or []
+        anchor_words = _quote_words(p.get("premise") or "")
         quotes = []
         for inst in instances[:limit]:
             text = inst.get("chunk_text") or inst.get("sentence")
@@ -211,7 +271,9 @@ class Synthesizer:
             src = inst.get("source_file") or ""
             page = inst.get("page_id")
             loc = f"{src}#p{page}" if src and page is not None else str(src)
-            quote = f'  > "{str(text)[:200]}"'
+            win = (_anchor_window(str(text), anchor_words, 600)
+                   if anchor_words else str(text)[:220])
+            quote = f'  > "{win}"'
             if loc:
                 quote += f" ({loc})"
             quotes.append(quote)
@@ -219,6 +281,14 @@ class Synthesizer:
 
     @staticmethod
     def _confidence_of(p: dict) -> Confidence:
+        # 单见证叙述来源（C 通道金额回退 / B 通道机制判定 / B2 推断桥）
+        # 不得标 reproducible——文本判定，封顶 associative（与
+        # report._confidence_level 同规则，否则头部总分与逐条矛盾）
+        comp = ((p.get("evidence") or {}).get("computed")) or {}
+        if comp.get("discovery") == "chunk_fallback" \
+                or comp.get("kind") in ("narrative_mechanism",
+                                        "narrative_bridge"):
+            return Confidence.ASSOCIATIVE
         op = p.get("operator", "")
         if op in ("contribute", "prescribe", "forecast"):
             return Confidence.CONTRIBUTORY
@@ -271,22 +341,46 @@ class Synthesizer:
                     f"(effect={top['effect']:+.2f}, n_co={top['n_companies']}, "
                     f"consistency={top['consistency']:.0%}); "
                     f"{len(eff)} effective candidates")
+        if comp.get("kind") == "narrative_mechanism":
+            # B 通道：chunk 叙述的机制关联（文本判定,interpretive 档）
+            return (f"mechanism narrated in filings: {comp.get('x')} -> "
+                    f"{comp.get('y')} (direction: {comp.get('direction')}) "
+                    f"[narrative, interpretive]")
+        if comp.get("kind") == "narrative_bridge":
+            # B2 通道：双侧独立证据 + LLM 推断桥（显式推断，非原文陈述）
+            return (f"INFERRED bridge (not stated in filings): "
+                    f"{comp.get('bridge')} "
+                    f"(direction: {comp.get('direction')}) "
+                    f"[cross-passage inference, interpretive]")
         unit = comp.get("unit", "USD")
         if comp.get("kind") == "lookup":
             return (f"{comp['keywords']}({comp['year']}) = "
                     f"{Synthesizer._fmt_value(comp['value'], unit)}")
+        if comp.get("kind") == "narrative_lookup":
+            # C 通道：chunk 叙述句来源的数值（非指标表），标注出处性质
+            return (f"{comp['keywords']}({comp['year']}) = "
+                    f"{Synthesizer._fmt_value(comp['value'], unit)} "
+                    f"[narrative disclosure]")
         if comp.get("kind") == "ratio":
             return (f"{comp['numerator']}({comp['year']})="
                     f"{Synthesizer._fmt_value(comp['value_num'], unit)} / "
                     f"{comp['denominator']}({comp['year']})="
                     f"{Synthesizer._fmt_value(comp['value_den'], unit)} "
                     f"= {comp['percentage']:.2f}%")
+        # compare：方向显式渲染（diff 符号唯一决定，题干的预设方向词
+        # 无权覆盖——"dollar increase" 题算出负 diff 时必须渲染 DECREASE）
+        direction = comp.get("direction")
+        if direction is None:
+            d = comp.get("diff") or 0
+            direction = ("increase" if d > 0 else "decrease" if d < 0
+                         else "flat")
         base = (f"{comp['year_a']}={Synthesizer._fmt_value(comp['value_a'], unit)}, "
                 f"{comp['year_b']}={Synthesizer._fmt_value(comp['value_b'], unit)}, "
-                f"diff={Synthesizer._fmt_value(comp['diff'], unit)}")
+                f"diff={Synthesizer._fmt_value(comp['diff'], unit)} "
+                f"({direction.upper()}")
         if comp.get("ratio") is not None:
-            base += f", ratio={comp['ratio']:.4f}"
-        return base
+            base += f", {comp['ratio'] * 100:+.2f}%"
+        return base + ")"
 
     @staticmethod
     def _render_fallback(answer: TypedAnswer,

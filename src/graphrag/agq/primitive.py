@@ -29,6 +29,7 @@ confidence = |X ∧ p₀| / |X|。
 分析算子 ν 及成立条件 validity 规定"如何计算"和"何时能够进入答案"。
 """
 import itertools
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -42,6 +43,69 @@ EDGE_ATTRS = (
     "ticker", "year", "start_date", "end_date", "source_file", "page_id",
     "chunk_id", "chunk_text",
 )
+
+
+# ---- ψ 求值查询的 X 构造（形式合法化）----
+#
+# Fan et al.（PVLDB 2020 §2 / PVLDB 2024 §2）：GAR 的 X 只能是 Q[x̄] 上
+# 谓词的合取——attribute / edge / ML / variable / constant 五种 literal，
+# 一段自然语言问句不是合法 X。检索/叙述通道的 ψ 基元（无 p₀ 的求值查询）
+# 在此把整段问句降级为 gloss，X 由最小绑定谓词合取给出（ticker/year
+# 常量谓词 + chunk_text 话题相似谓词）。这些谓词只参与展示/审计/接地，
+# 判定仍走各通道自己的核验（LLM 判定/读值），不经图匹配——与
+# controller._metric_x_predicates 对数值查询的处理语义一致。
+
+#: 来源限定语不是前提的一部分（"described in AIG's 2022 filing"）
+PROVENANCE_RE = re.compile(
+    r"\s*(?:as\s+)?(?:described|disclosed|reported|stated|shown) in .+$",
+    re.IGNORECASE)
+
+#: 疑问框架（whether/if/wh-词+助动词）——剥掉后才是断言核心
+_WH_FRAME_RE = re.compile(
+    r"^\s*(?:whether|if)\s+|^\s*(?:what|how|why|when|where|which|who|whom)"
+    r"\s+(?:was|were|is|are|did|does|do|could|would|might|can|should|"
+    r"has|have|had)\s+", re.IGNORECASE)
+
+#: 尾巴上的关系从句/补充说明不属于话题锚（"..., which were reported
+#: at $35 million after these hedging adjustments"）——话题谓词要最小
+_REL_TAIL_RE = re.compile(
+    r",?\s+(?:which|that)\s+(?:were|was|is|are|has|have|had)\b.*$"
+    r"|,?\s+after\s+.*$", re.IGNORECASE)
+
+_CLAIM_YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+
+
+def declarative_core(text: str) -> str:
+    """剥疑问框架/关系从句尾巴/来源限定语，留断言核心（chunk_text
+    话题谓词的常量）。
+
+    "whether AIG sold Validus Re in 2023" → "AIG sold Validus Re in 2023"
+    """
+    s = _WH_FRAME_RE.sub("", (text or "").strip())
+    s = _REL_TAIL_RE.sub("", s)
+    return PROVENANCE_RE.sub("", s).strip(" .?,")
+
+
+def claim_x_predicates(gtext: str, tickers: Optional[List[str]] = None,
+                       topics: Optional[List[str]] = None,
+                       var: str = "t") -> List["Predicate"]:
+    """ψ 求值查询的最小 X：ticker/year 常量谓词 + 话题相似谓词的合取。
+
+    年份只在恰好一个不同年份出现时绑定——单行 year 只能取一值，
+    跨年叙述（X 侧 2022 / Y 侧 2023）绑两个 year 谓词是形式矛盾。
+    """
+    preds: List[Predicate] = []
+    if tickers:
+        preds.append(Predicate("eq_const", var, "ticker",
+                               const=str(tickers[0])))
+    years = {int(y) for y in _CLAIM_YEAR_RE.findall(gtext or "")}
+    if len(years) == 1:
+        preds.append(Predicate("eq_const", var, "year", const=years.pop()))
+    for topic in topics or []:
+        t = str(topic).strip(" .?,")
+        if t:
+            preds.append(Predicate("sim_const", var, "chunk_text", const=t))
+    return preds
 
 
 def _fmt_const(c: Any) -> str:
@@ -148,6 +212,7 @@ class EvidenceTrail:
     confidence: float = 0.0     # 置信度 |X ∧ p₀| / |X|
     coverage: float = 0.0       # 证据覆盖度（对象范围匹配比例）
     computed: Optional[dict] = None  # 算子计算值（compare 的 diff/ratio 等）
+    repair_note: Optional[str] = None  # Ver 形式修复记录（方向词归位等）
 
     def to_dict(self) -> dict:
         return {
@@ -158,6 +223,7 @@ class EvidenceTrail:
             "confidence": self.confidence,
             "coverage": self.coverage,
             "computed": self.computed,
+            "repair_note": self.repair_note,
         }
 
 
@@ -190,6 +256,9 @@ class RulePrimitive:
     # s：生命周期状态
     status: CandidateStatus = CandidateStatus.PROPOSED
 
+    # motif（型+例）：核查时由 Ver 回填——本规则在图上的匹配实例集
+    motif: Optional["Motif"] = field(default=None, repr=False, compare=False)
+
     # 管理信息
     id: int = field(default_factory=lambda: next(_id_counter))
     parents: List[int] = field(default_factory=list)  # 由哪些基元扩展而来（推理链）
@@ -197,7 +266,9 @@ class RulePrimitive:
     def premise_fol(self) -> str:
         """X 的谓词渲染：t.entity ≈ 'hedging' ∧ t.year = 2021。
 
-        无谓词时退化为 NL premise（gloss）。"""
+        无谓词时退化为 NL premise（gloss）——兜底路径；各通道构造点
+        应保证 X 非空（claim_x_predicates / _metric_x_predicates），
+        问句原文永远不是合法 X。"""
         if self.x_predicates:
             return " ∧ ".join(p.fol() for p in self.x_predicates)
         return self.premise
@@ -220,7 +291,7 @@ class RulePrimitive:
         if self.y_predicate is not None:
             head = f"φ = Q[{vars_}]({x} → {self.y_predicate.fol()})"
         else:
-            head = f"ψ = Q[{vars_}]({x}) → answer = h(x̄)（满足 X 的赋值本身）"
+            head = f"ψ = Q[{vars_}]({x}) → answer = h(x̄) (the assignment satisfying X itself)"
         return f"{head}\n    Q[{vars_}] = {q}" if q else head
 
     def _pattern_predicates(self) -> str:
@@ -259,7 +330,7 @@ class RulePrimitive:
         return " ∧ ".join(preds)
 
     def to_dict(self) -> dict:
-        return {
+        d = {
             "id": self.id,
             "query": self.query,
             "target": self.target,
@@ -279,3 +350,31 @@ class RulePrimitive:
             "status": self.status.value,
             "parents": self.parents,
         }
+        if self.motif is not None:
+            # motif 概要进 trace（实例本体已在 evidence.support_instances，
+            # 不重复序列化 2000 条匹配）
+            d["motif"] = self.motif.summary()
+        return d
+
+
+@dataclass
+class Motif:
+    """motif = 规则（"型"）+ 匹配实例（"例"），两者绑成一等对象。
+
+    型：(X)-[transfer]->(Y)——规则给出的可解释骨架（graph_pattern +
+    X/p₀ 谓词，由 rule 引用承载）；例：张三给李四转账——赋值 h 映射
+    出的具体边行记录。型与例绑在一起传递：验证（support/confidence
+    的输入）、反馈（样本回填 Ind）、深挖（新锚点从例里抽）、展示
+    （前端子图 + 实例列表）消费的是同一个 motif，不再是"规则和
+    实例各跑各的"。
+    """
+    rule: "RulePrimitive"          # 型：规则（图模式 + 谓词约束）
+    instances: List[dict]          # 例：匹配实例（截断到 limit 的子集）
+    n_total: int = 0               # 匹配总数（截断前的真实规模）
+    stats: Dict[str, Any] = field(default_factory=dict)  # per-hop 结构/话题统计
+
+    def summary(self) -> dict:
+        """trace/报告用概要（实例列表不内嵌，证据走 evidence 通道）。"""
+        return {"n_total": self.n_total,
+                "n_instances": len(self.instances),
+                "stats": self.stats}

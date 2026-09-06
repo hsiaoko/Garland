@@ -10,12 +10,14 @@ X 与 p₀ 都是元组变量上的谓词（t.A = c / t.A = s.B / t.A ≈ c / t.
 元组变量遍历 KG 三元组表 R 的行（schema 见 primitive.EDGE_ATTRS）。
 """
 import json
+import os
 import re
 import time
 from typing import Any, Dict, List, Optional
 
 from graphrag.agq.planner import Planner, salvage_json_objects
 from graphrag.agq.primitive import Predicate, RulePrimitive
+from graphrag.agq.primitive import PROVENANCE_RE as _PROVENANCE_RE
 from graphrag.agq.types import AnalysisType
 from graphrag.generation.llm_client import LLMClient
 
@@ -30,38 +32,21 @@ Available graph relationships: {relation_hints}
    pick relationships whose direction fits the premise)
 Common relationship motifs in this KG (entity_type)-[:relationship]->(target_type), with frequencies:
 {motif_menu}
+Meta-graph paths between the anchored node types of THIS question (hard-earned
+structural truth: patterns built outside these paths almost always match ZERO
+instances; DEAD END middle types have no outgoing edge to the target type —
+never route a 2-hop chain through them). Off-menu relationships exist in the
+long tail; you may propose one, only when no menu path fits:
+{schema_menu}
+{grounding}
+{pointer_section}
+{analyst_skill}
 {context_section}
+{rules_section}
+{chain_section}
 {feedback_section}
 
-FORMAL MODEL. The KG is an edge table R with schema:
-  R(entity, entity_type, relationship, target, target_type, ticker, year,
-    start_date, end_date, source_file, page_id, chunk_id, chunk_text)
-Tuple variables (t, s, t0, t1, ...) range over rows of R (one row = one edge).
-A rule is a GAR  φ = Q[x̄](X → p₀):
-  - Q[x̄]: graph pattern (executable form: graph_pattern below; tuple variables
-    joined by  t0.target = t1.entity);
-  - X: precondition, a CONJUNCTION OF PREDICATES over the variables;
-  - p₀: consequence, ONE predicate.
-Predicate grammar (Deng et al. ICDE 2022; Fan et al. PVLDB 2022):
-  {{"var": "t", "attr": "year",      "op": "=", "const": 2021}}        t.year = 2021
-  {{"var": "t", "attr": "entity",    "op": "≈", "const": "hedging"}}   t.entity ≈ 'hedging'
-  {{"var": "t", "attr": "target",    "op": "=", "other_var": "s", "other_attr": "entity"}}
-  Attributes usable in predicates: entity, entity_type, relationship, target,
-  target_type, ticker, year, chunk_text.
-  op "="  = exact (normalized) equality; op "≈" = fuzzy/semantic match
-  (use ≈ for long entity/metric names, = for year/ticker/relationship/type).
-
-HARD CONSTRAINTS on form:
-1. X is a conjunction of DECLARATIVE predicates, NEVER an interrogative clause.
-   INVALID: "whether AIG sold Validus Re in 2023", "if requirements influenced sales".
-2. DIRECTION (increase vs decrease) lives ONLY in p₀ as a relationship constant
-   (t.relationship = 'negatively_impacts'  vs  t.relationship = 'increase'),
-   NEVER inside X and never buried in prose. X selects the POPULATION
-   (topic + object + time); p₀ tests the DIRECTION on that population.
-3. ANTI-CIRCULARITY: if p₀ tests a directional relationship, graph_pattern must
-   NOT pre-filter that relationship (leave pattern.relationship out, or use a
-   neutral one like 'discloses') — otherwise verification is trivially circular.
-4. p₀ must not already appear in X (trivial rules are useless).
+{form_skill}
 
 Respond with ONLY a JSON list. Three candidate shapes:
 
@@ -104,6 +89,9 @@ Respond with ONLY a JSON list. Three candidate shapes:
    "operator": "correlate",
    "graph_pattern": {{"source": "MET"}}}}]
    - premise: ONE-LINE natural-language summary of X → p₀ (display gloss only).
+   - mechanism: ONE-LINE mechanism chain behind the hypothesis (analyst
+     reasoning, e.g. "downgrade → collateral posting → liquidity pressure →
+     forced sale"); display/trace only, not evaluated.
    - x: REQUIRED predicate conjunction. Keep entity/metric names as written in
      filings; decompose topic / object / year / segment into SEPARATE predicates.
    - y: REQUIRED single predicate.
@@ -115,25 +103,30 @@ Respond with ONLY a JSON list. Three candidate shapes:
 
 3. Multi-edge motif GAR — the premise is a PATH of two relationships
    (e.g. a requirement that impacts a metric). Tuple variables t0, t1 are
-   joined by t0.target = t1.entity:
-[{{"premise": "credit rating requirements negatively impact AIG financial metrics",
+   joined by t0.target = t1.entity. HARD CONSTRAINTS 2-3 apply to EVERY
+   edge: the direction relationship of t1 lives ONLY in p₀ — it must NOT
+   appear in X and NOT in the pattern (edges[1] carries NO "relationship"
+   key; dst_type is allowed, it is a scope constraint not a direction).
+   X selects the POPULATION (what the requirement is, what the impacted
+   metric is); p₀ tests the DIRECTION on that population:
+[{{"premise": "credit rating requirements negatively impact AIG net pre-tax loss",
    "variables": ["t0", "t1"],
    "x": [
      {{"var": "t0", "attr": "entity", "op": "=", "const": "AIG"}},
      {{"var": "t0", "attr": "relationship", "op": "=", "const": "subject_to"}},
      {{"var": "t0", "attr": "target", "op": "≈", "const": "credit rating agency requirements"}},
-     {{"var": "t1", "attr": "relationship", "op": "=", "const": "negatively_impacts"}},
-     {{"var": "t1", "attr": "target_type", "op": "=", "const": "FIN_METRIC"}}],
-   "y": {{"var": "t1", "attr": "target", "op": "≈", "const": "net pre-tax loss"}},
+     {{"var": "t1", "attr": "target", "op": "≈", "const": "net pre-tax loss"}}],
+   "y": {{"var": "t1", "attr": "relationship", "op": "=", "const": "negatively_impacts"}},
    "operator": "correlate",
    "graph_pattern": {{"edges": [
      {{"src": "AIG", "relationship": "subject_to", "dst_var": "req"}},
-     {{"src_var": "req", "relationship": "negatively_impacts",
-       "dst_type": "FIN_METRIC"}}]}}}}]
+     {{"src_var": "req", "dst_var": "metric", "dst_type": "FIN_METRIC"}}]}}}}]
    - edges[0].src: the entity name; edges[1].src_var references dst_var from
      the previous edge; dst_type optional on any edge (use node labels from the
      motif menu, e.g. "REGULATORY_REQUIREMENT");
-   - prefer relationships from the hints or the motif menu (exact underscore form).
+   - prefer relationships from the hints or the motif menu (exact underscore form);
+   - for DIAGNOSTIC goals propose BOTH directions as separate candidates
+     (same X, p₀ = 'negatively_impacts' and p₀ = 'increase').
 
 Do NOT use "contribute"/"aggregate" (not supported yet)."""
 
@@ -148,10 +141,7 @@ _XY_PATTERNS = (
     re.compile(r"relationship between (.+?) and (.+)", re.IGNORECASE),
 )
 
-# 来源限定语不是 X/Y 的一部分（"described in AIG's 2022 filing"）
-_PROVENANCE_RE = re.compile(
-    r"\s*(?:as\s+)?(?:described|disclosed|reported|stated|shown) in .+$",
-    re.IGNORECASE)
+# _PROVENANCE_RE 已上移 primitive.py（形式层唯一事实源），此处为别名
 _YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 _POSSESSIVE_RE = re.compile(r"\b[A-Z][A-Za-z]*'s\s+")
 
@@ -201,11 +191,31 @@ _DIRECTION_UP_REL = "increase"
 
 
 class Constructor:
-    """候选基元构造器。"""
+    """候选基元构造器。
 
-    def __init__(self, llm_client: LLMClient, max_candidates: int = 3) -> None:
+    skill_path：分析师 skill pack（领域手册）路径，注入构造提示提升
+    motif 的分析质量（机制链模板 + 财报语言手册）；默认
+    skills/financial_analyst.md，None 显式关闭。
+    FORM_SKILL：规则形式权威定义（skills/gar_form.md），永远注入——
+    X/p₀ 的合法形态以它为准，prompt 不再内联形式定义。"""
+
+    DEFAULT_SKILL = os.path.join(os.path.dirname(__file__),
+                                 "skills", "financial_analyst.md")
+    FORM_SKILL = os.path.join(os.path.dirname(__file__),
+                              "skills", "gar_form.md")
+
+    def __init__(self, llm_client: LLMClient, max_candidates: int = 3,
+                 skill_path: Optional[str] = DEFAULT_SKILL) -> None:
         self.llm = llm_client
         self.max_candidates = max_candidates
+        self.analyst_skill = ""
+        if skill_path and os.path.exists(skill_path):
+            with open(skill_path, encoding="utf-8") as f:
+                self.analyst_skill = f.read()
+        self.form_skill = ""
+        if os.path.exists(self.FORM_SKILL):
+            with open(self.FORM_SKILL, encoding="utf-8") as f:
+                self.form_skill = f.read()
 
     def construct(
         self,
@@ -216,20 +226,68 @@ class Constructor:
         feedback: Optional[List[Dict[str, Any]]] = None,
         parents: Optional[List[int]] = None,
         motif_menu: Optional[str] = None,
+        schema_menu: Optional[str] = None,
+        grounding: Optional[str] = None,
         context_facts: Optional[List[str]] = None,
+        verified_rules: Optional[List[str]] = None,
+        chain_context: Optional[List[str]] = None,
+        pointer_text: Optional[str] = None,
     ) -> List[RulePrimitive]:
         """构造候选基元；带 feedback 时为反馈修正后的再构造。
 
         motif_menu：KG 全局 motif 榜（来自 GraphMeta），与局部
         relation_hints 互补——hints 来自问题实体邻边，motif 来自全图先验。
+        schema_menu：锚定类型对之间的 meta graph 路径菜单（1-hop 关系 /
+        2-hop 链 / 死胡同），把 motif 生成从自由猜测约束为受控选择。
+        grounding：实例接地——话题词映射到锚实体邻边的真实节点名
+        （无节点的话题显式标注，只能走 chunk_text 载体）；
+        LLM 引用真实节点名，而非编造"类型合法、实例为空"的名字。
         context_facts：上游子问题的已验证结论（依赖波次执行时注入），
-        作为已知 X 侧事实——假设要解释/关联它们，不得重新推导。"""
+        作为已知 X 侧事实——假设要解释/关联它们，不得重新推导。
+        verified_rules：规则资产库的同 ticker/话题已验证规则——企业
+        数字 AI 资产，作为 GROUND TRUTH 先验注入，不得重复假设同模式。
+        chain_context：链式行走的已验证前序跳 + 新锚点（深挖轮注入）——
+        从前序跳的中间节点出发，假设朝向 Y 的下一跳。
+        pointer_text：Plan 层 X/Y 查询指针段（agq/pointer.py 解析）——
+        X/Y 短语已对接真实数据（锚点节点、真实话题节点、候选关系、
+        指标行、年份→来源文件约束），motif 必须绑定这些具体名。"""
         feedback_section = ""
         if feedback:
             feedback_section = (
                 "Previous verification feedback (avoid rejected directions, "
-                "apply revision hints):\n" + json.dumps(feedback, ensure_ascii=False)
-            )
+                "apply revision hints; 'samples' are REAL matched instances "
+                "from the KG — read them before rephrasing):\n"
+                + json.dumps(feedback, ensure_ascii=False))
+        chain_section = ""
+        if chain_context:
+            chain_section = (
+                "VERIFIED CHAIN SO FAR (each line below is EVIDENCED on the "
+                "KG — ground truth). We are digging deeper toward the target "
+                "phenomenon Y. Hypothesize the NEXT hop DEPARTING FROM the "
+                "new anchor(s): bind graph_pattern.source to the anchor node, "
+                "and make X's topic literals continue the chain (the anchor's "
+                "subject matter), with Y as the eventual landing:\n"
+                + "\n".join(f"  - {c}" for c in chain_context))
+        pointer_section = ""
+        if pointer_text:
+            pointer_section = (
+                "QUERY POINTERS — the X/Y phrases of this sub-question were "
+                "already resolved against the actual data stores (pure data "
+                "probe, no guessing): which anchor nodes EXIST, which real "
+                "neighbor node names carry each topic, which relations "
+                "co-occur, which metric rows exist, and which years / "
+                "source_files constrain the search. Bind your motifs to "
+                "THESE concrete names — do NOT re-phrase the X/Y text into "
+                "invented node or metric names:\n" + pointer_text)
+        rules_section = ""
+        if verified_rules:
+            rules_section = (
+                "Verified rule assets on this KG (established by prior "
+                "verification runs — GROUND TRUTH, same status as upstream "
+                "facts: reuse them as known facts, quote their predicate "
+                "bindings; do NOT re-hypothesize the same pattern — build "
+                "NEW hypotheses that extend or connect them):\n"
+                + "\n".join(f"  - {r}" for r in verified_rules))
         context_section = ""
         if context_facts:
             context_section = (
@@ -246,7 +304,16 @@ class Constructor:
             analysis_type=analysis_type.value,
             relation_hints=", ".join(relation_hints or []) or "(unknown)",
             motif_menu=motif_menu or "  (unavailable)",
+            schema_menu=schema_menu or "  (unavailable — propose from the "
+                                       "global motif menu above)",
+            grounding=grounding or "GROUNDING: (unavailable)",
+            pointer_section=pointer_section or "QUERY POINTERS: (unavailable)",
+            form_skill=self.form_skill or "(GAR form spec unavailable)",
+            analyst_skill=(self.analyst_skill
+                           or "(no analyst skill pack loaded)"),
             context_section=context_section,
+            rules_section=rules_section,
+            chain_section=chain_section,
             feedback_section=feedback_section,
             max_candidates=self.max_candidates,
         )
@@ -293,6 +360,9 @@ class Constructor:
                              else ["t"])
             # compare 候选的数值核查入参（years 校验为两个整数）
             scope: Dict[str, Any] = {}
+            if item.get("mechanism"):
+                # 机制链一句话（分析师推理痕迹，只进 trace/展示，不参与判定）
+                scope["mechanism"] = str(item["mechanism"])
             if item.get("metric_keywords"):
                 scope["metric_keywords"] = str(item["metric_keywords"])
             if item.get("metric_keywords_b"):

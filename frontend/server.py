@@ -3,8 +3,8 @@
 Serves the static SPA in this folder and exposes:
 
     GET  /api/health        -> {"status": "ok", "records": N, "pipeline": ...}
-    GET  /api/records       -> [summary of each precomputed record]
-    GET  /api/records/{id}  -> full record incl. trace (reasoning chain + evidence)
+    GET  /api/records       -> [id + question of each sample] (question bank only)
+    GET  /api/records/{id}  -> full record incl. trace (unused by the SPA)
     GET  /api/graph/meta    -> dataset statistics (outputs/graph_meta.json)
     GET  /api/rules         -> dataset-wide GAR library
     POST /api/query         -> live query through the real AGQ pipeline
@@ -17,7 +17,8 @@ Run from the repo root:
 The pipeline (KG store, LLM client, metric store, AGQController) is loaded
 lazily on the first /api/query call — loading the CSR graph pickle takes a
 while, so the first live query is slow; subsequent ones are not.
-Precomputed records are loaded from outputs/agq_eval20.json (GARLAND_DATA).
+Every answer is computed live; GARLAND_DATA (outputs/agq_eval20.json) only
+supplies sample question texts for the picker, never cached answers.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -37,11 +39,17 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = Path(__file__).resolve().parent
 DEFAULT_DATA = REPO_ROOT / "outputs" / "agq_eval20.json"
 
+# graphrag 包入路径（缓存查询等模块级调用也要用，不能等 _get_pipeline）
+_SRC = str(REPO_ROOT / "src")
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+
 app = FastAPI(title="Garland frontend")
 
 
 class QueryRequest(BaseModel):
     question: str
+    no_cache: bool = False  # true = 跳过缓存强制重算（并刷新缓存）
 
 
 @lru_cache(maxsize=1)
@@ -158,6 +166,66 @@ def rules_library() -> dict:
     return {"count": len(rules), "rules": rules}
 
 
+@app.get("/whitepaper")
+def whitepaper():
+    """The project's research paper (references/main.pdf), linked from the
+    landing page. Override with the GARLAND_WHITEPAPER env var."""
+    path = Path(os.environ.get("GARLAND_WHITEPAPER", REPO_ROOT / "references" / "main.pdf"))
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="whitepaper not found")
+    return FileResponse(path, media_type="application/pdf", filename="garland-whitepaper.pdf")
+
+
+# --- skill files (Ind prompt injections) -------------------------------------
+# analyst: domain persona pack (financial_analyst.md) — swap this to retarget
+# the framework to another domain/scenario. form: GAR form authority spec
+# (gar_form.md), always injected; edit with care.
+SKILL_FILES = {
+    "analyst": REPO_ROOT / "src" / "graphrag" / "agq" / "skills" / "financial_analyst.md",
+    "form": REPO_ROOT / "src" / "graphrag" / "agq" / "skills" / "gar_form.md",
+}
+
+
+class SkillRequest(BaseModel):
+    name: str = "analyst"
+    content: str
+
+
+def _skill_path(name: str) -> Path:
+    path = SKILL_FILES.get(name)
+    if path is None:
+        raise HTTPException(status_code=404, detail=f"unknown skill '{name}' (known: {sorted(SKILL_FILES)})")
+    return path
+
+
+@app.get("/api/skill")
+def get_skill(name: str = "analyst") -> dict:
+    path = _skill_path(name)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail=f"skill file missing: {path}")
+    return {
+        "name": name,
+        "path": str(path.relative_to(REPO_ROOT)),
+        "content": path.read_text(encoding="utf-8"),
+        "pipeline_loaded": _PIPELINE is not None,
+    }
+
+
+@app.put("/api/skill")
+def put_skill(req: SkillRequest) -> dict:
+    path = _skill_path(req.name)
+    path.write_text(req.content, encoding="utf-8")
+    # Hot-reload into the already-loaded pipeline so the next /api/query picks
+    # it up without a service restart (Constructor caches skill text at init).
+    # If the pipeline is not loaded yet, the fresh file is read at first load.
+    hot = False
+    if _PIPELINE is not None:
+        attr = "analyst_skill" if req.name == "analyst" else "form_skill"
+        setattr(_PIPELINE.constructor, attr, req.content)
+        hot = True
+    return {"ok": True, "hot_reloaded": hot}
+
+
 # --- live AGQ pipeline (lazy singleton) -------------------------------------
 
 _PIPELINE = None
@@ -212,6 +280,7 @@ def _get_pipeline():
             api_key=gen.get("api_key"),
             temperature=gen.get("temperature", 0.0),
             max_tokens=8192,
+            disable_thinking=gen.get("disable_thinking", False),
         )
 
         metric_store = None
@@ -225,11 +294,26 @@ def _get_pipeline():
             metric_store._load_slim()
             glossary = MetricGlossary.load_if_exists(str(metrics_path))
 
+        # 规则资产库（与 scripts/ask.py 对齐）：已验证 GAR 作为先验注入 Ind；
+        # kg_version 用 graph_path 的 mtime 充当图构建戳，KG 重建后旧资产降权
+        rule_store = None
+        rule_store_path = REPO_ROOT / "outputs" / "rule_store" / "rules.jsonl"
+        if rule_store_path.exists():
+            from graphrag.agq.rulestore import RuleStore
+
+            gpath = str(get_path(config, "kg.graph_path"))
+            try:
+                kg_version = f"{os.path.basename(gpath)}:{int(os.path.getmtime(gpath))}"
+            except OSError:
+                kg_version = None
+            rule_store = RuleStore(str(rule_store_path), kg_version=kg_version)
+
         _PIPELINE = AGQController(
             llm, store, max_rounds=2, debug=False,
             retriever=retriever,
             metric_store=metric_store, glossary=glossary,
             graph_meta=GraphMeta.load_if_exists(),
+            rule_store=rule_store,
         )
     except HTTPException:
         raise
@@ -239,18 +323,9 @@ def _get_pipeline():
     return _PIPELINE
 
 
-@app.post("/api/query")
-def query(req: QueryRequest) -> dict:
-    """Live query through the AGQ pipeline. Returns the same record shape as
-    the precomputed samples (trace uses the current goals-based schema)."""
-    ctrl = _get_pipeline()
-    t0 = time.time()
-    try:
-        trace = ctrl.answer(req.question)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"pipeline error: {e}")
-    # 与 scripts/ask.py 共用同一份报告契约（前端主体仍用完整 trace，
-    # report 提供紧凑的 rules / reasoning_chain 摘要，便于对齐 CLI 输出）
+def _record_from_trace(question: str, trace: dict, t0: float,
+                       cached: bool = False) -> dict:
+    """trace → /api/query 响应（live 与缓存回放共用同一契约）。"""
     from graphrag.agq.report import build_report
 
     report = build_report(trace)
@@ -266,17 +341,63 @@ def query(req: QueryRequest) -> dict:
     ]
     return {
         "id": int(t0 * 1000) % 100_000_000,
-        "question": req.question,
+        "question": question,
         "answer_text": trace.get("answer_text", ""),
+        "answer_body": trace.get("answer_body", ""),
+        "answer_summary": trace.get("answer_summary"),
         "confidence": (trace.get("answer") or {}).get("confidence", "insufficient"),
         "n_verified": statuses.count("supported"),
         "statuses": statuses,
         "trace": trace,
         "report": report,
+        "cached": cached,
         "elapsed": time.time() - t0,
     }
 
 
+def _cache_dir() -> Path:
+    return REPO_ROOT / "outputs" / "answer_cache"
+
+
+@app.post("/api/query")
+def query(req: QueryRequest) -> dict:
+    """Live query through the AGQ pipeline. Returns the same record shape as
+    the precomputed samples (trace uses the current goals-based schema).
+
+    结果缓存：命中即回放（不加载 1.6GB 图、不调 LLM，秒回）；
+    图重建（mtime 变化）后旧缓存自动失效。"""
+    from graphrag import answer_cache as ac
+    from graphrag.utils.config import get_path, load_config
+
+    t0 = time.time()
+    kg_version = ac.kg_version_of(
+        str(get_path(load_config(None), "kg.graph_path")))
+    ck = ac.cache_key(req.question, "agq", kg_version)
+    if not req.no_cache:
+        hit = ac.load(str(_cache_dir()), ck)
+        if hit is not None and hit.get("trace") is not None:
+            print(f"[cache] hit for: {req.question[:60]}…", flush=True)
+            return _record_from_trace(req.question, hit["trace"], t0,
+                                      cached=True)
+    ctrl = _get_pipeline()
+    try:
+        trace = ctrl.answer(req.question)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"pipeline error: {e}")
+    ac.save(str(_cache_dir()), ck,
+            {"kind": "agq", "report": None, "trace": trace})
+    return _record_from_trace(req.question, trace, t0)
+
+
 # --- static SPA (mounted last so /api/* wins) -----------------------------
+
+@app.get("/assets/galand.pdf", include_in_schema=False)
+def whitepaper_pdf():
+    """白皮书始终直读 docs/galand.pdf——重新生成后立即生效，无需拷贝/重启。"""
+    p = REPO_ROOT / "docs" / "galand.pdf"
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="docs/galand.pdf not found")
+    return FileResponse(p, media_type="application/pdf")
+
 
 app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="spa")

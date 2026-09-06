@@ -111,7 +111,11 @@ class CorrelateOperator(AnalysisOperator):
         )
 
     def holds(self, result: OperatorResult, validity: Dict[str, Any]) -> bool:
-        return (result.value["support"] >= validity.get("min_support", 0.0)
+        # support 正下限：无下限时 5% 支持率也 holds（实测假阳），
+        # GAR 惯例要求最小支持度；注意这只管"支持率过低"类假阳，
+        # 词法打标虚高的假阳（support 0.2+ 但证据是泛指段）要靠
+        # 证据语义审计（backlog），不是阈值能挡的
+        return (result.value["support"] >= validity.get("min_support", 0.05)
                 and result.value["confidence"] >= validity.get("min_confidence", 0.5))
 
 

@@ -87,6 +87,7 @@ def main():
         # 推理型模型（gemini flash 等）的思考 token 计入 max_tokens：
         # 词表/schema 注入后 prompt 变大、推理变长，2048 会把 Plan JSON 截断
         max_tokens=8192,
+        disable_thinking=gen.get("disable_thinking", False),
     )
 
     qa_data = load_qa(str(get_path(config, "data.qa_path")))

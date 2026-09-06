@@ -261,6 +261,10 @@ class MetricStore:
             return None
         a, b = ra["value"], rb["value"]
         diff = b - a
+        # 方向是计算值的属性，由符号唯一决定（增/降/平）——下游渲染
+        # 与 Syn 综合以此为准，题干的预设方向词（"increase"）无权覆盖
+        direction = "increase" if diff > 0 else ("decrease" if diff < 0
+                                                 else "flat")
         # 量级护栏：同一指标跨年差 100 倍以上，几乎必然是一侧换算缺失
         # （如 "60,841" 原始值 vs 5.38e10 已换算值），宁可缺失不猜数
         scale_suspect = (
@@ -276,6 +280,7 @@ class MetricStore:
             "year_a": year_a, "value_a": a,
             "year_b": year_b, "value_b": b,
             "diff": diff, "ratio": diff / a if a else None,
+            "direction": direction,
             "n_matched": ra["n_matched"] + rb["n_matched"],
             # 两年都有重复证据才算强结论（可复现级的最低要求）
             "strong": ra["strong"] and rb["strong"],

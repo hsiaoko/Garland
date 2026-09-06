@@ -1,0 +1,317 @@
+% Garland White Paper — compile with tectonic/xelatex from the docs/ directory.
+% Fonts: ../tools/fonts/NotoSansCJKsc-{Regular,Bold}.otf (downloaded, OFL licensed).
+\documentclass[11pt]{ctexart}
+\usepackage[a4paper,margin=2.5cm,top=2.8cm,bottom=2.8cm]{geometry}
+\usepackage{xcolor}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage[most]{tcolorbox}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage[hidelinks]{hyperref}
+
+% ---------- fonts: Noto Sans CJK for both CJK and Latin (uniform modern look)
+\setmainfont[Path=../tools/fonts/,BoldFont=NotoSansCJKsc-Bold.otf,ItalicFont=NotoSansCJKsc-Regular.otf]{NotoSansCJKsc-Regular.otf}
+\setCJKmainfont[Path=../tools/fonts/,BoldFont=NotoSansCJKsc-Bold.otf]{NotoSansCJKsc-Regular.otf}
+\setCJKsansfont[Path=../tools/fonts/,BoldFont=NotoSansCJKsc-Bold.otf]{NotoSansCJKsc-Regular.otf}
+\setCJKmonofont[Path=../tools/fonts/,BoldFont=NotoSansCJKsc-Bold.otf]{NotoSansCJKsc-Regular.otf}
+
+% ---------- palette (brand colors, print-safe)
+\definecolor{ink}{HTML}{0B1220}
+\definecolor{muted}{HTML}{64748B}
+\definecolor{garnet}{HTML}{0E9F6E}   % deep emerald for print
+\definecolor{gblue}{HTML}{2563EB}
+\definecolor{lightbg}{HTML}{F6F8FB}
+
+% ---------- section headings: green number + ink title
+\titleformat{\section}{\Large\bfseries\color{ink}}{\textcolor{garnet}{\thesection}}{0.7em}{}
+\titleformat{\subsection}{\large\bfseries\color{ink}}{\thesubsection}{0.7em}{}
+\titlespacing{\section}{0pt}{22pt}{10pt}
+\titlespacing{\subsection}{0pt}{14pt}{6pt}
+
+\setlist{nosep,leftmargin=1.6em}
+\setlength{\parskip}{4pt}
+\linespread{1.28}
+
+% ---------- boxes
+\newtcolorbox{hookbox}{colback=lightbg,colframe=gblue,boxrule=0pt,leftrule=2.5pt,
+  arc=2mm,left=10pt,right=10pt,top=8pt,bottom=8pt,fontupper=\large\bfseries\color{ink}}
+\newtcolorbox{abstractbox}{colback=lightbg,colframe=garnet,boxrule=0pt,leftrule=2.5pt,
+  arc=2mm,left=10pt,right=10pt,top=8pt,bottom=8pt}
+\newtcolorbox{todobox}{colback=lightbg,colframe=muted,boxrule=0.6pt,
+  arc=2mm,left=10pt,right=10pt,top=8pt,bottom=8pt,coltext=muted,halign=center}
+
+% ---------- confidence caps
+\newcommand{\capbadge}[2]{\colorbox{#1}{\textcolor{white}{\small\textbf{#2}}}}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\color{muted}Garland White Paper}
+\fancyhead[R]{\small\color{muted}v0.1 · 2026-09}
+\fancyfoot[C]{\small\color{muted}\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+
+\begin{document}
+
+% ================= title =================
+\begin{center}
+  {\small\color{muted}\textsc{Garland White Paper}}\\[10pt]
+  {\Huge\bfseries\color{ink} Garland:可验证的 GraphRAG}\\[10pt]
+  {\large\color{ink} 每一个答案,都是一条被验证过的图关联规则}\\[8pt]
+  {\small\color{muted} v0.1 · 2026-09 · 配套系统:Garland Q\&A · 研究申请书:references/main.pdf}
+\end{center}
+
+\vspace{6pt}
+\begin{abstractbox}
+\textbf{摘要.}\;企业正把数据整合成知识图谱、挂上大模型做问答(GraphRAG)。这条链路能回答“是什么”,
+却回答不了“为什么”:从问题到答案之间没有可检验的中间结构,相似性被当成了支撑,相关被当成了因果,
+检索被当成了推理。Garland 是一个可验证的 GraphRAG 系统:它以图关联规则(GAR)
+$\varphi = Q[\bar{x}](X_1 \wedge \dots \Longrightarrow Y)$ 为分析的中间表示,把问答组织为
+\textbf{Int $\to$ Plan $\to$ Ret $\cup$ (Ind $\rightleftarrows$ Ver)* $\to$ Syn} 的流水线——候选规
+则先经数据核查(support / confidence / coverage、指标重算、回测重放)再进入答案;每个答案附带证
+据、计算过程与封顶的可信等级;验证过的规则沉淀为可复用的企业知识资产。
+\end{abstractbox}
+
+% ================= 1 =================
+\section{背景:GraphRAG 与企业知识问答}
+
+企业知识问答正在收敛到一种标准形态:把多源数据(财报、公告、业务库)抽取、对齐成一张知识图谱,
+再挂上一个大模型做自然语言问答——即 GraphRAG。相比纯文本的向量 RAG,图谱带来了实体、关系与时
+间维度上的显式结构,使检索可以沿着关系走,而不再只依赖文本相似度。
+
+这条链路回答“是什么”已经足够好:事实在数据里,检索到、贴进上下文、生成出来即可。但企业真正
+关心的问题,往往不是“是什么”,而是\textbf{“为什么”“会怎样”“怎么办”}。
+
+% ================= 2 =================
+\section{问题:一个“为什么”就够了}
+
+以一个典型的经营分析问题为例:
+
+\begin{hookbox}
+“我们的日活一直很稳定,但上个季度的收入下降了 8\%。根本原因是什么?”
+\end{hookbox}
+
+把它交给现有的 GraphRAG 系统,系统会检索到一批相关的文本与指标,然后生成一段流畅的解释。这段解
+释读起来专业,但三个追问就能让它现形:
+
+\begin{itemize}
+  \item \textbf{可信吗?} 检索到的内容只是“相关”,模型却把它组织成了“因果”——语气越流畅,误导
+        性越强;
+  \item \textbf{依据在哪?} 答案没有指向证据的精确位置,读者无法确认结论出自图谱的哪一部分、哪一
+        份文件的哪一页;
+  \item \textbf{能重放吗?} 同一问题不同时刻、不同人问,答案可能不同——推理是一次黑箱采样,无法
+        复现、无法审计。
+\end{itemize}
+
+更根本的是,它\textbf{无法回答“为什么”}:RAG 的设计假设是“答案已经在文本里”,而诊断、预测、
+处方类问题的结论并不躺在任何一段文本里,必须被\textbf{计算出来、再被验证}。
+
+缺的不是更强的模型,也不是更多的检索。\textbf{缺的是一个可检验的中间结构}:从问题到答案之间,没
+有显式的“前提 $X$ 是什么、结论 $Y$ 是什么、$X$ 凭什么推出 $Y$、这条推出关系在数据上被多少实例
+支持”。没有这一层,可信、可复现、可验证都无从谈起——你连“要验证的对象”都不存在。
+
+% ================= 3 =================
+\section{Garland:方法与系统}
+
+\textbf{Garland 是一个可验证的 GraphRAG 系统。它的核心主张只有一条:答案的每一个结论,都必须以
+一条图关联规则(GAR)的形式显式给出,并且在进入答案之前,先在数据上被验证过。}
+
+GAR 的形式是 $\varphi = Q[\bar{x}](X_1 \wedge X_2 \wedge \dots \Longrightarrow Y)$:$Q$ 是图模式
+(motif 的拓扑约束),$X$ 是属性谓词的合取(前提),$Y$ 是结论谓词。motif 由一条逻辑规则和它
+在数据库中的匹配共同组成——它就是分析过程中那个缺失的\textbf{中间表示}:同时说清涉及图谱中的哪
+个结构、前提是什么、结论是什么。以形式逻辑而非自然语言段落来表达分析,是进步而不是退步
+(Dijkstra, EWD~667);只有形式化了,验证才有抓手。
+
+围绕 GAR,Garland 坚持三条设计原则:
+
+\begin{itemize}
+  \item \textbf{验证先于生成}——结论在出现在答案里之前已经过数据核查,而不是生成后由另一个
+        LLM 事后打分;
+  \item \textbf{成色如实标注}——每个答案按最弱一环封顶可信等级;查不出来的部分与查出来的部分
+        同样醒目;
+  \item \textbf{规则即资产}——验证过的规则沉淀进规则库,成为可复用、可增值的企业知识,而非一
+        次性的对话产物。
+\end{itemize}
+
+名字 Garland(花环)寓意正在于此:\textbf{一条条被验证的规则,编织成可信的知识之环}。
+
+% ================= 4 =================
+\section{Architecture Overview}
+
+\subsection{总览}
+
+\begin{center}
+\begin{tcolorbox}[colback=white,colframe=muted!40,arc=2mm,width=0.94\linewidth]
+  \centering\small
+  \textbf{\color{muted}\textsc{控制层(LLM 分析控制)}}\\[4pt]
+  \fbox{\textbf{① Int} 问题理解}\;$\to$\;\fbox{\textbf{② Plan} 目标分解}\;$\to$\;
+  \fbox{\textbf{\color{gblue}④ Ind $\rightleftarrows$ Ver} 候选构造与核查}\;$\to$\;
+  \fbox{\textbf{⑤ Syn} 答案综合}\\[3pt]
+  {\color{muted} 输入:自然语言问题 / 上游已验证结论;输出:(结论, 证据, 计算过程, 可信等级)}
+\end{tcolorbox}
+{\small\color{muted} $\blacktriangle$ 候选送检 \;|\; 核查结果(支持 / 反例 / 未知 + 修正反馈)$\blacktriangledown$}\\[2pt]
+\begin{tcolorbox}[colback=white,colframe=muted!40,arc=2mm,width=0.94\linewidth]
+  \centering\small
+  \textbf{\color{muted}\textsc{检索与核查层(数据神谕)}}\\[4pt]
+  \fbox{\textbf{③ Ret} 图三元组 $\cup$ 指标表 $\cup$ 文本块}\qquad
+  \fbox{\textbf{Ver} 模式匹配 · 分析算子 · 反例检验}\\[3pt]
+  {\color{muted} support / confidence / coverage · 指标表精确重算 · 回测窗口重放 · 处理组-对照组一致性}
+\end{tcolorbox}
+{\small\color{muted} $\blacktriangledown$}\\[2pt]
+\begin{tcolorbox}[colback=white,colframe=muted!40,arc=2mm,width=0.94\linewidth]
+  \centering\small
+  \textbf{\color{muted}\textsc{数据层}}\\[3pt]
+  FinReflectKG(CSR 图存储)· 指标表(MetricStore + Glossary)· chunk 向量索引(bge-m3)
+\end{tcolorbox}
+{\small\color{muted} $\blacktriangledown$ 验证通过的规则沉淀 / 先验复用 $\blacktriangle$}\\[2pt]
+\begin{tcolorbox}[colback=white,colframe=muted!40,arc=2mm,width=0.94\linewidth]
+  \centering\small
+  \textbf{\color{muted}\textsc{资产层}}\\[3pt]
+  规则库(RuleStore,按 KG 版本管理)· 领域 Skill 包(Ind 的领域手册,可编辑、可换领域)
+\end{tcolorbox}
+\vspace{2pt}
+{\small\color{muted} 图 1 · Garland 总体架构:控制层提出候选,数据神谕核查,资产层沉淀与复用}
+\end{center}
+
+\subsection{统一的形式:四类问题,一种规则}
+
+企业分析问题看似五花八门,本质上只有四类,且都能写成 $X \Longrightarrow Y$:
+
+\begin{center}\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{类型} & \textbf{$X$(前提/自变量)} & \textbf{$Y$(目标/因变量)} & \textbf{求解方式} \\
+\midrule
+描述 & 已知:实体+指标+时期的完整绑定 & 形式已知,值未知 & 检索/聚合,无假设搜索 \\
+诊断 & 未知:待假设的原因集 & 已知:待解释的现象 & Ind 提出候选 $X$,Ver 核查 \\
+预测 & 已知:历史特征/规律 & 未知:未来值 & 算法从历史推 $Y$,验证=回测 \\
+处方 & 已知:当前状态+约束 & 目标形态已知 & 在行动集 $A$ 上搜索使 $Y$ 最优的干预 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+类型只改变“求解方式”,不改变“表达形式”。因此整条流水线对四类问题是同构的:都是围绕 GAR 的
+提出与核查。
+
+\subsection{五阶段流水线}
+
+\begin{itemize}
+  \item \textbf{① Int 问题理解}:规范化问题 $\hat{q}$,识别类型、$Y$(目标)、$X$ 提示、实体与时间窗;
+  \item \textbf{② Plan 目标分解}:拆成子问题与目标(goal),标注依赖波次——上游已验证结论作为
+        下游的已知 $X$ 注入;
+  \item \textbf{③ Ret 证据检索}:图三元组 $\cup$ 属性指标表 $\cup$ 文本块(bge-m3 向量检索);
+  \item \textbf{④ Ind $\rightleftarrows$ Ver 候选—核查循环}:Ind 在领域 skill 指导下构造候选
+        GAR(motif 拓扑 + 属性依赖);Ver 按算子选择验证方式——查表/比较走指标表精确重算,预测走
+        回测窗口重放,处方走处理组-对照组一致性,叙述关联走匹配实例 + LLM 证据审计(封顶
+        associative)。未通过者带着反馈回流修正,直至收敛或预算耗尽;
+  \item \textbf{⑤ Syn 答案综合}:仅接受已验证结论,按子问题组织答案,显式声明封顶等级,未证实
+        部分明确标注“无法回答”。
+\end{itemize}
+
+\subsection{验证神谕:每条规则都要过数据这一关}
+
+Ver 层对每条候选规则计算 support / confidence / coverage,并给出判定所依据的\textbf{具体实例}:
+匹配到的 KG 三元组、数值引自哪份文件的哪一页、回测的每个窗口。规则不通过时,拒绝原因与修正提
+示回流给 Ind,候选修正后再送检。任何结论在进入答案之前,已经在数据上被检验过。
+
+\subsection{封顶等级:答案永远不虚报自己的成色}
+
+\begin{center}
+\capbadge{garnet}{REPRODUCIBLE}\quad
+\capbadge{gblue}{CONTRIBUTORY}\quad
+\capbadge{orange!85!black}{ASSOCIATIVE}\quad
+\capbadge{muted}{INSUFFICIENT}
+\end{center}
+
+\begin{itemize}
+  \item \textbf{REPRODUCIBLE}——对图谱属性/指标表的确定性计算(查表/聚合/比较),可精确重放;
+  \item \textbf{CONTRIBUTORY}——回测/贡献/处方类证据,支持结论但不保证因果;
+  \item \textbf{ASSOCIATIVE}——仅统计关联或单一叙述来源,明确不是因果;
+  \item \textbf{INSUFFICIENT}——证据不足,系统如实说“不知道”,而不是编一个。
+\end{itemize}
+
+\subsection{规则库:验证过的规则是企业资产}
+
+每条已验证的 GAR 连同支撑指标写入规则库,按 KG 版本管理。后续提问中,同主体、同话题的既有规
+则作为 GROUND TRUTH 先验注入 Ind:\textbf{不重复假设已建立的机制,只在其上延伸和连接}。分析经
+验第一次开始随使用而增值,而不是随对话结束而蒸发。
+
+\subsection{Skill 包:框架可换领域}
+
+Ind 的假设构造由一份可编辑的 skill 包(领域手册,如“资深财报分析师”)引导:机制链模板、领域
+语言手册、形式约束。切换到新领域时替换 skill 即可,管线与验证机制不变;skill 在前端可直接查看、
+编辑,保存即热生效。
+
+\subsection{界面:把推理链摆到台面上}
+
+四栏工作台对应流水线的每一层抽象:\textbf{Chat}(问答与封顶等级)、\textbf{Reasoning Chain}
+(五阶段 DAG、子问题依赖、目标判定)、\textbf{Motif}(选中规则的拓扑约束与属性依赖
+$X_1 \wedge \dots \Longrightarrow Y$)、\textbf{Verification}(匹配实例、出处引文、重算过程、回
+测窗口)。读者可以从任何一句结论出发,一路点回它在图谱中的依据——\textbf{答案不是被“相信”的,
+是被“检查”的}。
+
+% ================= 5 =================
+\section{讨论:与 Tree-of-Thoughts / DAG-of-Thoughts 的区别}
+
+先说一个坦诚的结论:\textbf{在 Plan 层,Garland 的执行骨架就是 DAG,与 DAG-of-Thought(DoT)
+同构——在这个意义上,Garland 本身就是一种 DoT}。我们并不声称发明了新的推理拓扑;本质区别不
+在形状,而在\textbf{节点里装的是什么、边上流的是什么、谁来裁决真值}。
+
+\begin{center}\small
+\begin{tabular}{@{}p{2.1cm}p{5.6cm}p{7.2cm}@{}}
+\toprule
+ & \textbf{ToT / DoT} & \textbf{Garland} \\
+\midrule
+\textbf{结构} & CoT 为链;ToT 为树(分岔、自评、剪枝,分支不汇合);DoT 为 DAG(子任务并行、多
+父汇合) & Plan 层同样是 DAG;区别在于每个节点内部还有一个 Ind $\rightleftarrows$ Ver 假设-证伪闭
+环 \\
+\addlinespace
+\textbf{节点语义} & 一段文本想法(“思路”),真假由 LLM 再读一遍自评 & 子目标 + 形式化验证:每个节
+点产出过了核查闸口的 GAR 结论(带 support/confidence、出处、可信等级),或诚实的
+UNKNOWN——\textbf{验证不是自评,是数据裁决} \\
+\addlinespace
+\textbf{边的语义} & 思路引用:下游节点“读到”上游的文本 & 数据依赖:上游的 $Y$ 作为 GROUND TRUTH
+注入下游的 $X$,规则是“只可引述、不得重新推导”——下游不能篡改上游已验证的数 \\
+\addlinespace
+\textbf{汇合语义} & 多父汇合靠 LLM 把几段文本揉在一起 & Syn 汇合有强度纪律:reproducible 才能当事
+实说,associative 只能说“关联”,桥接结论封顶——\textbf{汇合不许放大置信度} \\
+\addlinespace
+\textbf{生命周期} & 跑完一题,推理结构即被丢弃 & 规则库让 DAG 的已验证节点沉淀为资产:下一题的
+Ind 直接站在库里已验证规则上构造,失败分支的指纹直接剪枝——\textbf{DAG 的有效节点随时间变多,
+重复验证随时间变少} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+换言之:ToT/DoT 回答的是“推理过程应该是什么形状”,Garland 回答的是“推理过程中的每一步凭什
+么可信”。形状上我们坦然站在 DoT 的肩膀上;真正新增的是节点内部那个 Ind $\rightleftarrows$ Ver
+闭环,以及让整张 DAG 跨问题生长的规则库。
+
+% ================= 6 =================
+\section{Case Study}
+
+\begin{todobox}
+TO ADD——将放入端到端案例:诊断型 / 描述型 / 预测型 / 处方型各一,展示从问题到已验证规则链的
+完整过程。
+\end{todobox}
+
+% ================= 7 =================
+\section{Conclusion}
+
+大模型让“得到一个回答”变得免费,也让“轻信一个回答”变得昂贵。企业知识问答的下半场,竞争的
+不是谁的语言更流畅,而是谁的推理链经得起检查。
+
+Garland 的选择是:\textbf{宁可如实地说“证据不足”,也不流利地编一个答案};每一个给出的结论,都
+附带它被验证过的方式。可信、可复现、可验证——这不是三个形容词,而是每一条图关联规则必须同时
+满足的三个工程约束。
+
+\vspace{12pt}
+\begin{center}\small\color{muted}
+当前实现:FinReflectKG(SEC 10-K 语料;5.3 万实体 / 8 万边 / 1750 万三元组)与
+FinReflectKG-MultiHopQA 评测集。\\
+管线细节见 docs/agq\_architecture.md,规则形式定义见 src/graphrag/agq/skills/gar\_form.md。
+\end{center}
+
+\end{document}

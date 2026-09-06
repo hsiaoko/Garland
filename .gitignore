@@ -30,3 +30,6 @@ data/
 
 # Third-party (910MB, 独立 git 仓库)
 third_party/
+
+# Local LaTeX toolchain & fonts (tectonic conda env, CJK fonts — 本地产物)
+tools/

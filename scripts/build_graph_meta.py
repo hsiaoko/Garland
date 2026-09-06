@@ -41,6 +41,9 @@ TRIPLE_FILES = sorted(glob.glob(str(REPO_ROOT / "data" / "FinReflectKG" / "data"
 CSR_META = REPO_ROOT / "outputs" / "matrixgraph_full_csr" / "meta.yaml"
 CHUNK_META = REPO_ROOT / "outputs" / "indexes" / "bge-m3-chunks" / "metadata.json"
 OUT = REPO_ROOT / "outputs" / "graph_meta.json"
+# 全量 motif 索引（meta graph）：推理管线的 schema 路由用，
+# 与 graph_meta.json（前端概览，只留 top-200）分开存
+SCHEMA_OUT = REPO_ROOT / "outputs" / "graph_schema.json"
 
 COLUMNS = ["entity_type", "relationship", "target_type", "extraction_type",
            "ticker", "year", "source_file"]
@@ -111,6 +114,18 @@ def main() -> None:
         json.dump(meta, f, indent=2)
     print(f"wrote {OUT}: {meta.get('num_vertices')} vertices, "
           f"{meta.get('num_edges')} edges, {len(meta['relationships'])} relationship types")
+
+    # 全量 (entity_type, relationship, target_type) 计数索引——meta graph。
+    # Ind 的类型路径菜单（哪些类型之间有哪些关系、哪条链是死胡同）和
+    # Ver 的 schema 可行性判断都从这里来；只截 count>=2 的长尾单行噪声
+    # （count=1 多为抽取错误，且零/非零判别靠关系级词表兜底）
+    full_motifs = [
+        [et, rel, tt, n] for (et, rel, tt), n in motif_counter.most_common()
+        if n >= 2
+    ]
+    with SCHEMA_OUT.open("w") as f:
+        json.dump({"motifs": full_motifs}, f, separators=(",", ":"))
+    print(f"wrote {SCHEMA_OUT}: {len(full_motifs):,} typed motifs (count>=2)")
 
 
 if __name__ == "__main__":

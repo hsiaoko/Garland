@@ -5,10 +5,12 @@ data:
   kg_dir: "data/FinReflectKG/data"
   qa_path: "data/FinReflectKG-MultiHopQA/final_master_dataset.json"
 
-# 采样与规模控制（因为全图 1751 万三元组太大，先采样做实验）
+# 采样与规模控制
 sampling:
-  # KG 采样：每个 parquet 文件最多读取多少行；0 表示不限制（加载全量）
-  kg_rows_per_file: 100000
+  # KG 采样：每个 parquet 文件最多读取多少行；0 表示不限制（加载全量）。
+  # 2026-08-17 起默认全量（17.5M 三元组）——采样 58.8% 时 Robbins-Cisco
+  # 等人事关系边被丢弃，事实证明知识缺口来自采样而非数据本身。
+  kg_rows_per_file: 0
   # QA 实验时最多用多少条问题
   qa_limit: 1
 
@@ -75,7 +77,13 @@ generation:
   api_base: 'http://tokenapi.grandhoo.com:3000/v1'
   api_key: "${PIOD_API_KEY}"
   temperature: 0.0
-  max_tokens: 512
+  # deepseek-v4-flash 是推理模型：思考 token 计入 max_tokens，且不封顶——
+  # 实测 Plan prompt 思考用掉 6.1k token，预算耗尽时 content 直接为空串
+  # （HTTP 200，finish_reason=length）。结构化 JSON 任务不需要长思考：
+  # disable_thinking 后 3s 内返回（原 55s），空 content 问题根除。
+  disable_thinking: true
+  # 思考已关，4096 是输出本身的富余量（Plan 的双层 JSON ~1.7k 字符）
+  max_tokens: 4096
 
 # 输出
 output:

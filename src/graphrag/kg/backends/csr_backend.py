@@ -149,16 +149,43 @@ class CSRBackend(GraphBackend):
             return min(candidates, key=len)
         return None
 
-    def get_edge_metadata(self, entity: str, target: str) -> Optional[Dict[str, Any]]:
-        """获取指定有向边的元数据。"""
+    def get_edge_metadata(self, entity: str, target: str,
+                          relation: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """获取指定有向边的元数据。
+
+        relation 为 None 时返回主关系（首条）记录，与原行为一致；
+        指定 relation 且它命中 alt_relations 多关系保全列时，返回该关系
+        自己的 chunk_text/year/source_file/page_id（对齐取值）。"""
         self._ensure_finalized()
         eidx = self._edge_index_by_names.get((entity, target))
         if eidx is None:
             return None
-        return {
+        base = {
             name: self._get_edge_attr_value(name, eidx)
             for name in self.edge_attributes.list_attributes()
+            if not name.startswith("alt_")
         }
+        if relation is None:
+            return base
+        alt_attr = self.edge_attributes.get_attribute("alt_relations")
+        if alt_attr is None or relation == base.get("relationship"):
+            return base
+        alts = [str(a) for a in self.edge_attributes.get_list(
+            "alt_relations", eidx)]
+        if relation not in alts:
+            return None  # 该对之间没有这个关系——诚实缺失
+        i = alts.index(relation)
+        rec = dict(base)
+        rec["relationship"] = relation
+        for alt_col, key in (("alt_chunk_texts", "chunk_text"),
+                             ("alt_source_files", "source_file"),
+                             ("alt_page_ids", "page_id"),
+                             ("alt_years", "year")):
+            if self.edge_attributes.get_attribute(alt_col) is not None:
+                vals = self.edge_attributes.get_list(alt_col, eidx)
+                if i < len(vals):
+                    rec[key] = vals[i]
+        return rec
 
     def _get_edge_attr_value(self, attr_name: str, eidx: int) -> Any:
         """按属性类型读取边属性值。"""
@@ -196,27 +223,38 @@ class CSRBackend(GraphBackend):
             for eidx in range(
                 int(self.csr.out_offset[lid]), int(self.csr.out_offset[lid + 1])
             ):
-                rel = self.edge_attributes.get_string("relationship", eidx)
-                if relation is not None and rel != relation:
+                rels = self._edge_relations(eidx)
+                if relation is not None and relation not in rels:
                     continue
                 nbr_lid = int(self.csr.outgoing_edges[eidx])
                 nbr_gid = self.csr.local_id_to_global_id(nbr_lid)
                 nbr_name = self.id_to_name[nbr_gid]
-                results.append((nbr_name, rel, "out"))
+                # 多重图展开：一条拓扑边的每个关系各产一个元组
+                for rel in rels:
+                    results.append((nbr_name, rel, "out"))
 
         if direction in ("in", "both"):
             for eidx in range(
                 int(self.csr.in_offset[lid]), int(self.csr.in_offset[lid + 1])
             ):
-                rel = self.edge_attributes.get_string("relationship", eidx)
-                if relation is not None and rel != relation:
+                rels = self._edge_relations(eidx)
+                if relation is not None and relation not in rels:
                     continue
                 nbr_lid = int(self.csr.incoming_edges[eidx])
                 nbr_gid = self.csr.local_id_to_global_id(nbr_lid)
                 nbr_name = self.id_to_name[nbr_gid]
-                results.append((nbr_name, rel, "in"))
+                for rel in rels:
+                    results.append((nbr_name, rel, "in"))
 
         return results
+
+    def _edge_relations(self, eidx: int) -> List[str]:
+        """一条拓扑边的全部关系（主关系 + alt_relations 多关系保全列）。"""
+        rel = self.edge_attributes.get_string("relationship", eidx)
+        if self.edge_attributes.get_attribute("alt_relations") is None:
+            return [rel]
+        alts = self.edge_attributes.get_list("alt_relations", eidx)
+        return [rel] + [str(a) for a in alts] if alts else [rel]
 
     def multi_hop_neighbors(
         self,
@@ -248,7 +286,8 @@ class CSRBackend(GraphBackend):
                 if max_nodes is not None and len(visited) >= max_nodes:
                     break
 
-                edge_data = self.get_edge_metadata(current, nbr) or {}
+                edge_data = self.get_edge_metadata(current, nbr,
+                                                   relation=rel) or {}
                 new_path = path + [nbr]
                 results.append((new_path, edge_data))
 

@@ -120,7 +120,6 @@ const Overview = (() => {
 
   function ruleCard(rule) {
     const gp = rule.graph_pattern || {};
-    const f = (v) => (typeof v === "number" ? v.toFixed(2) : "—");
     return `
       <div class="rule-card">
         <div class="rule-head">
@@ -135,7 +134,6 @@ const Overview = (() => {
         </div>
         <div class="rule-dep"><span class="gar-label">X</span><p>${esc(rule.premise || "")}</p></div>
         <div class="rule-dep"><span class="gar-label">Y</span><p>${esc(rule.target || "")}</p></div>
-        <div class="rule-metrics">s ${f(rule.support)} · c ${f(rule.confidence)} · cov ${f(rule.coverage)}</div>
       </div>`;
   }
 

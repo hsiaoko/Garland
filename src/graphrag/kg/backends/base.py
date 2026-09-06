@@ -55,9 +55,12 @@ class GraphBackend(ABC):
 
     @abstractmethod
     def get_edge_metadata(
-        self, entity: str, target: str
+        self, entity: str, target: str, relation: Optional[str] = None
     ) -> Optional[Dict[str, Any]]:
-        """获取指定边 (entity -> target) 的元数据。"""
+        """获取指定边 (entity -> target) 的元数据。
+
+        relation 为 None 时返回主关系记录；指定时返回该关系自己的记录
+        （多重图：同一对节点间可能有多种关系）。"""
         ...
 
     @abstractmethod

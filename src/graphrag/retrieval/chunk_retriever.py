@@ -57,7 +57,57 @@ class ChunkRetriever:
                 "source_file": item.get("source_file"),
                 "page_id": item.get("page_id"),
                 "chunk_id": item.get("chunk_id"),
+                "chunk_row": row,  # 全局唯一行号（chunk_id 在该索引里不可靠）
                 "ticker": item.get("ticker"),
                 "year": item.get("year"),
             })
         return facts
+
+    def lexical_scan(self, group_sets: List[List[List[str]]],
+                     tickers: Optional[List[str]] = None,
+                     years: Optional[List[int]] = None,
+                     limit: int = 20) -> List[Dict[str, Any]]:
+        """词法扫描（向量检索的互补通道）：按短语组 AND 锁定 chunk。
+
+        数值/专名类事实（"pre-tax loss of $78 million"）语义上被 chunk
+        里的其他内容稀释，向量 top-k 可能捞不到；但它们的词面锚点极强，
+        全量扫该公司 chunk 的子串匹配是确定性的。
+        group_sets：降级阶梯，每组是 AND 的短语集合（组内 OR 变体），
+        如 [[["pre-tax loss","pretax loss"], ["validus","sale"]],
+            [["pre-tax loss","pretax loss"]]]——先用最严的一组扫，
+        0 命中换下一组。years 为软偏好（匹配年份排前）。"""
+        wanted = {str(t).upper() for t in tickers} if tickers else None
+        yr = {int(y) for y in years} if years else None
+        for groups in group_sets:
+            norm_groups = [[p.lower() for p in alts] for alts in groups]
+            hits = []
+            for meta in self.vector_index.metadata:
+                row = meta.get("chunk_row")
+                if row is None or row >= len(self.chunk_texts):
+                    continue
+                if wanted and str(meta.get("ticker") or "").upper() \
+                        not in wanted:
+                    continue
+                text = self.chunk_texts[row]
+                if not text:
+                    continue
+                body = text.lower()
+                if all(any(p in body for p in alts)
+                       for alts in norm_groups):
+                    hits.append(meta)
+                    if len(hits) >= limit * 2:
+                        break
+            if hits:
+                if yr:
+                    hits.sort(key=lambda m: 0 if m.get("year") in yr else 1)
+                return [{"chunk_text": self.chunk_texts[m.get("chunk_row")]
+                         if m.get("chunk_row") is not None else "",
+                         "source_file": m.get("source_file"),
+                         "page_id": m.get("page_id"),
+                         "chunk_id": m.get("chunk_id"),
+                         "chunk_row": m.get("chunk_row"),
+                         "ticker": m.get("ticker"),
+                         "year": m.get("year"),
+                         "channel": "lexical"}
+                        for m in hits[:limit]]
+        return []

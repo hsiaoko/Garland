@@ -1,11 +1,11 @@
 /**
  * api.js — backend adapter.
  *
- * The stub server (server.py) exposes:
- *   GET  /api/health          -> {status: "ok", records: N}
- *   GET  /api/records         -> [{id, question, confidence, n_verified, elapsed}]
- *   GET  /api/records/{id}    -> full record incl. trace (see outputs/agq_eval20.json)
- *   POST /api/query {question}-> full record (live pipeline; 501 until wired up)
+ * The server (server.py) exposes:
+ *   GET  /api/health          -> {status: "ok", records: N, pipeline: ...}
+ *   GET  /api/records         -> [{id, question}] sample question bank (texts only)
+ *   GET  /api/records/{id}    -> full record incl. trace (unused by the SPA)
+ *   POST /api/query {question}-> full record, computed live by the AGQ pipeline
  *
  * To point the UI at your real backend instead, either:
  *   - implement the same routes in your FastAPI app and serve this folder, or
@@ -45,6 +45,25 @@ const api = {
       err.status = r.status;
       throw err;
     }
+    return body;
+  },
+
+  /** Skill pack (Ind prompt injection). name: "analyst" | "form". */
+  async getSkill(name = "analyst") {
+    const r = await fetch(`${API_BASE}/api/skill?name=${encodeURIComponent(name)}`);
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(body.detail || `skill ${r.status}`);
+    return body;
+  },
+
+  async saveSkill(name, content) {
+    const r = await fetch(`${API_BASE}/api/skill`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, content }),
+    });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(body.detail || `skill save ${r.status}`);
     return body;
   },
 };

@@ -1,0 +1,414 @@
+% Garland white-paper slides — beamer, 16:9, VLDB/SIGMOD demo style.
+% Compile from docs/:  ../tools/tectonic/bin/tectonic garland_slides.tex
+\documentclass[aspectratio=169]{beamer}
+\usetheme{Madrid}
+\usecolortheme{seahorse}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{footline}[frame number]
+
+\usepackage{amsmath,amssymb}
+\usepackage{xspace}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usepackage{booktabs}
+\usepackage{pifont}
+\usepackage{colortbl}
+\usetikzlibrary{shapes.geometric, arrows, arrows.meta, positioning, calc}
+
+\newcommand{\GAR}{GAR\xspace}
+\newcommand{\cmark}{\textcolor{green!55!black}{\ding{51}}}
+\newcommand{\xmark}{\textcolor{red!70!black}{\ding{55}}}
+
+% palette (same as the AGQ proposal deck)
+\colorlet{figBlue}{blue!60!black}
+\colorlet{figBlueBg}{blue!6}
+\colorlet{figGreen}{teal!60!black}
+\colorlet{figGreenBg}{teal!8}
+\colorlet{figOrange}{orange!75!black}
+\colorlet{figOrangeBg}{orange!10}
+\colorlet{figPurple}{violet!75!black}
+\colorlet{figPurpleBg}{violet!8}
+\colorlet{figGray}{black!55}
+\colorlet{figGrayBg}{black!4}
+\colorlet{figRed}{red!70!black}
+
+% shared card styles
+\tikzset{
+  card/.style={draw=black!35, rounded corners=2pt, fill=black!4,
+               align=center, inner sep=1.6mm},
+  good/.style={draw=green!50!black, rounded corners=2pt, fill=green!7,
+               align=center, inner sep=1.6mm},
+  bad/.style={draw=red!65!black, rounded corners=2pt, fill=red!5,
+              align=center, inner sep=1.6mm},
+  llmC/.style={draw=blue!45!black, rounded corners=2pt, fill=blue!6,
+               align=center, inner sep=1.6mm},
+  dbC/.style={draw=teal!60!black, rounded corners=2pt, fill=teal!6,
+              align=center, inner sep=1.6mm},
+  io/.style={draw=black!45, rounded corners=2pt, fill=white,
+             align=center, inner sep=1.6mm},
+  arr/.style={->, thick, draw=black!65},
+  fbk/.style={->, dashed, thick, draw=red!65!black},
+  use/.style={->, densely dotted, draw=black!45}
+}
+
+\title[Garland]{Garland: Verifiable GraphRAG}
+\subtitle{Every answer is a verified graph association rule}
+\author{Xiaoke Zhu}
+\institute{SICS}
+\date{September 2026}
+
+\begin{document}
+
+%===========================================
+% 1. Title
+%===========================================
+\begin{frame}
+\titlepage
+\end{frame}
+
+%===========================================
+% 2. Background: GraphRAG = enterprise KG + LLM
+%===========================================
+\begin{frame}{Background: Enterprise QA = Knowledge Graph + LLM}
+\begin{center}
+\resizebox{0.94\textwidth}{!}{%
+\begin{tikzpicture}[font=\sffamily\scriptsize, >={Latex[length=1.5mm]}]
+\node[card, text width=2.9cm, minimum height=1.5cm] (src) at (0,0)
+  {\textbf{enterprise data}\\ filings, reports,\\ business DBs};
+\node[dbC, text width=3.1cm, minimum height=1.5cm] (kg) at (4.1,0)
+  {\textbf{knowledge graph}\\ entities $\cdot$ relations\\ $\cdot$ time $\cdot$ attributes};
+\node[llmC, text width=2.9cm, minimum height=1.5cm] (llm) at (8.3,0)
+  {\textbf{LLM}\\ read retrieved\\ context, write\\ the answer};
+\node[io, text width=2.6cm, minimum height=1.5cm] (ans) at (12.2,0)
+  {\textbf{answer}\\ natural language};
+\draw[arr] (src) -- node[above, font=\sffamily\tiny]{extract, align} (kg);
+\draw[arr] (kg) -- node[above, font=\sffamily\tiny]{retrieve along edges} (llm);
+\draw[arr] (llm) -- (ans);
+\node[font=\sffamily, text=figGray] at (6.1,-1.5)
+  {the GraphRAG pattern --- retrieval follows \emph{structure}, not just text similarity};
+\end{tikzpicture}%
+}
+
+\vspace{0.4em}
+\begin{columns}[T]
+\begin{column}{0.48\textwidth}
+\centering
+\begin{tikzpicture}
+\node[good, text width=5.6cm, minimum height=1.9cm]
+  {\textbf{``What was X?''}\; \cmark\\[2pt]
+   {\footnotesize the fact is already in $G$:\\ retrieve it, paste it, say it}};
+\end{tikzpicture}
+\end{column}
+\begin{column}{0.48\textwidth}
+\centering
+\begin{tikzpicture}
+\node[bad, text width=5.6cm, minimum height=1.9cm]
+  {\textbf{``Why? Will it? What to do?''}\; \xmark\\[2pt]
+   {\footnotesize the conclusion is \emph{nowhere} in $G$:\\
+    it must be \textbf{constructed}, then \textbf{checked}}};
+\end{tikzpicture}
+\end{column}
+\end{columns}
+\end{center}
+\end{frame}
+
+%===========================================
+% 3. The problem: one "why" is enough (full page on the question)
+%===========================================
+\begin{frame}{The Problem: One ``Why?'' Is Enough}
+\begin{center}
+\begin{tikzpicture}
+\node[llmC, text width=13.6cm, minimum height=1.5cm, font=\sffamily]
+  {\Large ``DAU is flat --- but revenue fell 8\% last quarter.\\[2pt]
+   \textbf{What is the root cause?}''};
+\end{tikzpicture}
+
+\vspace{0.8em}
+\resizebox{0.94\textwidth}{!}{%
+\begin{tikzpicture}[font=\sffamily\scriptsize]
+\node[bad, text width=4.4cm, minimum height=3.1cm, align=left] at (0,0)
+  {\textbf{1.\; nowhere to look it up}\\[3pt]
+   the conclusion exists in \emph{no} table, chunk or triple ---
+   it must be \textbf{constructed} (diagnosis, not lookup)};
+\node[bad, text width=4.4cm, minimum height=3.1cm, align=left] at (5.2,0)
+  {\textbf{2.\; it takes \emph{iterative} reasoning}\\[3pt]
+   hypothesize causes $\to$ query the graph $\to$ check $\to$
+   revise --- the LLM must interact with the data \textbf{repeatedly},
+   not read once};
+\node[bad, text width=4.4cm, minimum height=3.1cm, align=left] at (10.4,0)
+  {\textbf{3.\; an unchecked answer is unusable}\\[3pt]
+   the answer drives decisions and audits --- without a
+   \textbf{trusted, explainable} chain, the enterprise
+   cannot act on it};
+\end{tikzpicture}%
+}
+
+\vspace{0.8em}
+{\small\itshape Retrieve-and-read gives fluent prose. Fluent prose is not a reasoning chain.}
+\end{center}
+\end{frame}
+
+%===========================================
+% 4. What's missing + why logical rules
+%===========================================
+\begin{frame}{The Missing Piece: a Checkable Intermediate Structure}
+\begin{center}
+\small
+$\varphi \;=\; \underbrace{Q[\bar{x}]}_{\text{pattern: the \emph{population}}}\;
+  \big(\underbrace{X_1 \wedge X_2 \wedge \cdots \Longrightarrow Y}_{\text{dependency: the \emph{claim}}}\big)$
+
+\vspace{0.5em}
+\resizebox{0.95\textwidth}{!}{%
+\begin{tikzpicture}[font=\sffamily\scriptsize]
+\node[dbC, text width=4.5cm, minimum height=2.2cm] at (0,0)
+  {\textbf{a \GAR{} says three things at once}\\[2pt]
+   {\footnotesize which part of the graph $\cdot$ what is the premise
+    $\cdot$ what is the conclusion}};
+\node[dbC, text width=4.5cm, minimum height=2.2cm] at (5.2,0)
+  {\textbf{motif = rule + its matches}\\[2pt]
+   {\footnotesize the intermediate representation of analysis:
+    the rule \emph{and} the instances that back it}};
+\node[good, text width=4.6cm, minimum height=2.2cm] at (10.4,0)
+  {\textbf{formal $\Rightarrow$ checkable}\\[2pt]
+   {\footnotesize support / confidence / witnesses
+    come from \emph{data}, never from the LLM}};
+\end{tikzpicture}%
+}
+
+\vspace{0.5em}
+\begin{block}{\footnotesize Dijkstra, EWD 667 --- \emph{On the foolishness of ``natural language programming''}}
+\footnotesize
+Expressing analysis in formal logic is \textbf{progress, not regress}:
+natural language is fluid precisely because it is imprecise; only a formal
+statement gives verification something to grip.
+\end{block}
+
+\vspace{0.2em}
+\centering
+{\small $\Rightarrow$ \textbf{Garland: every conclusion is stated as a \GAR{} and verified on data \emph{before} it enters the answer.}}
+\end{center}
+\end{frame}
+
+%===========================================
+% 5. Garland: characteristics
+%===========================================
+\begin{frame}{Garland: Three Commitments}
+\begin{center}
+\resizebox{0.96\textwidth}{!}{%
+\begin{tikzpicture}[font=\sffamily\scriptsize]
+\node[good, text width=4.6cm, minimum height=3.4cm, align=left] at (0,0)
+  {\textbf{1.\; verify before generate}\\[4pt]
+   the LLM \emph{proposes}, the database \emph{disposes} ---
+   a conclusion is checked on data before it is ever spoken\\[3pt]
+   {\tiny no post-hoc LLM self-grading}};
+\node[good, text width=4.6cm, minimum height=3.4cm, align=left] at (5.3,0)
+  {\textbf{2.\; honest confidence caps}\\[4pt]
+   every answer is capped by its weakest link:\\[2pt]
+   \textcolor{green!55!black}{\textbf{reproducible}}\;
+   \textcolor{blue!60!black}{\textbf{contributory}}\;
+   \textcolor{orange!75!black}{\textbf{associative}}\;
+   \textbf{insufficient}\\[3pt]
+   {\tiny what is not verified is stated as unknown}};
+\node[good, text width=4.6cm, minimum height=3.4cm, align=left] at (10.6,0)
+  {\textbf{3.\; rules as assets}\\[4pt]
+   verified \GAR s persist in a versioned rule store and become
+   priors for the next question\\[3pt]
+   {\tiny knowledge compounds instead of evaporating}};
+\end{tikzpicture}%
+}
+
+\vspace{0.8em}
+{\small Every claim carries its evidence, its computation, and its cap.}
+\end{center}
+\end{frame}
+
+%===========================================
+% 6. How Garland works (pipeline, one page)
+%===========================================
+\begin{frame}{How Garland Works: One Question, One Pipeline}
+\begin{center}
+\resizebox{0.93\textwidth}{!}{%
+\begin{tikzpicture}[font=\sffamily\scriptsize, >={Latex[length=1.3mm]}]
+\node[llmC, text width=2.15cm, minimum height=2.5cm] (int) at (0,0)
+  {\textbf{Int}\\[2pt] {\tiny normalize the question; type, target $Y$,
+   $X$-hints, time window}};
+\node[llmC, text width=2.15cm, minimum height=2.5cm] (plan) at (3.05,0)
+  {\textbf{Plan}\\[2pt] {\tiny sub-goal DAG with dependency waves}};
+\node[dbC, text width=2.15cm, minimum height=2.5cm] (ret) at (6.1,0)
+  {\textbf{Ret}\\[2pt] {\tiny graph triples $\cup$ metric table $\cup$
+   text chunks}};
+\node[llmC, draw=figRed, text width=2.55cm, minimum height=2.5cm] (loop) at (9.55,0)
+  {\textbf{Ind $\rightleftarrows$ Ver}\\[2pt] {\tiny hypothesize \GAR\ motifs;
+   check on data; revise on feedback}};
+\node[llmC, text width=2.15cm, minimum height=2.5cm] (syn) at (12.9,0)
+  {\textbf{Syn}\\[2pt] {\tiny verbalize certified claims; declare the cap}};
+\draw[arr] (int) -- (plan);
+\draw[arr] (plan) -- (ret);
+\draw[arr] (ret) -- (loop);
+\draw[arr] (loop) -- (syn);
+\draw[fbk] (loop.north east) .. controls +(0.4,1.0) and +(-0.4,1.0) ..
+  node[above, font=\sffamily\tiny]{counterexamples / missing bindings $\Rightarrow$ revise}
+  (loop.north west);
+\node[font=\sffamily\tiny, text=figGray] at (6.45,-1.8)
+  {output: (answer, evidence, replayable trace, confidence cap)};
+\end{tikzpicture}%
+}
+
+\vspace{0.5em}
+\footnotesize
+upstream verified conclusions enter downstream sub-goals as ground truth ---
+cite, never re-derive
+\end{center}
+\end{frame}
+
+%===========================================
+% 6. Architecture (own slide)
+%===========================================
+\begin{frame}{Architecture}
+\begin{center}
+\resizebox{0.97\textwidth}{!}{%
+\begin{tikzpicture}[font=\sffamily\scriptsize, >={Latex[length=1.5mm]}]
+% input / output
+\node[io, text width=2.0cm, minimum height=1.5cm] (qin) at (-8.3,0)
+  {\textbf{input}\\ {\tiny natural-language question}};
+\node[good, text width=2.2cm, minimum height=1.5cm] (aout) at (8.3,0)
+  {\textbf{output}\\ {\tiny answer + evidence\\ + trace + cap}};
+% control layer
+\node[llmC, text width=12.6cm, minimum height=2.3cm] (ctrl) at (0,0) {};
+\node[font=\sffamily\footnotesize\bfseries, text=blue!45!black] at (0,0.92)
+  {control layer (LLM analysis control)};
+\node[llmC, fill=white] (int) at (-4.4,0.1) {\textbf{Int}};
+\node[llmC, fill=white] (plan) at (-2.1,0.1) {\textbf{Plan}};
+\node[llmC, fill=white, draw=figRed, text width=2.6cm] (loop) at (0.8,0.1)
+  {\textbf{Ind $\rightleftarrows$ Ver}\\
+   {\tiny hypothesize / revise}};
+\node[llmC, fill=white] (syn) at (3.9,0.1) {\textbf{Syn}};
+\draw[arr] (qin) -- (int);
+\draw[arr] (int) -- (plan);
+\draw[arr] (plan) -- (loop);
+\draw[arr] (loop) -- (syn);
+\draw[arr] (syn) -- (aout);
+
+% oracle layer
+\node[dbC, text width=12.6cm, minimum height=1.9cm] (orc) at (0,-2.5) {};
+\node[font=\sffamily\footnotesize\bfseries, text=teal!60!black] at (0,-1.75)
+  {verification oracle (the data disposes)};
+\node[dbC, fill=white, text width=4.4cm] (ret) at (-3.2,-2.6)
+  {\textbf{Ret}\; graph $\cup$ metrics $\cup$ chunks};
+\node[dbC, fill=white, text width=4.6cm] (ver) at (2.6,-2.6)
+  {\textbf{Ver}\; pattern match $\cdot$ recompute\\
+   $\cdot$ backtest $\cdot$ counterexamples};
+\draw[arr] (-1.0,-1.2) -- (-1.0,-1.55)
+  node[midway, left, font=\sffamily\tiny]{candidate motifs};
+\draw[arr] (2.6,-1.55) -- (2.6,-1.2)
+  node[midway, right, font=\sffamily\tiny]{certified / refuted + feedback};
+
+% data layer
+\node[card, text width=12.6cm, minimum height=1.15cm] at (0,-4.15)
+  {\textbf{data layer}\quad FinReflectKG (CSR graph store) $\cdot$
+   metric store + glossary $\cdot$ chunk index (bge-m3)};
+\draw[arr] (0,-3.45) -- (0,-3.55);
+
+% asset layer
+\node[good, text width=12.6cm, minimum height=1.15cm] at (0,-5.65)
+  {\textbf{asset layer}\quad rule store (verified \GAR s, versioned by KG) $\cdot$
+   domain skill pack (editable, swappable per domain)};
+\draw[use] (-4,-4.72) -- (-4,-5.05);
+\draw[use] (4,-5.05) -- (4,-4.72)
+  node[midway, right, font=\sffamily\tiny]{verified rules sediment / priors reused};
+\end{tikzpicture}%
+}
+\end{center}
+\end{frame}
+
+%===========================================
+% 7. vs ToT / DoT
+%===========================================
+\begin{frame}{Discussion: How Does Garland Relate to ToT / GoT?}
+
+\begin{center}
+\small
+\textbf{Honest answer: at the plan level Garland \emph{is} a DAG-of-Thoughts.}\\
+\footnotesize The difference is not the topology --- it is what a node carries,
+what an edge carries, and who decides the truth.
+
+\vspace{0.4em}
+\scriptsize
+\begin{tabular}{@{}p{1.6cm}p{4.4cm}p{6.9cm}@{}}
+\toprule
+ & \textbf{ToT / GoT} & \textbf{Garland} \\
+\midrule
+language & thoughts are \emph{natural language} &
+ formal \GAR\ statements --- checkable by construction
+ (Dijkstra, EWD~667) \\
+\addlinespace
+structure & CoT chain; ToT tree (no merges); GoT/DoT DAG &
+ the same DAG skeleton --- plus an Ind $\rightleftarrows$ Ver
+ falsification loop \emph{inside} every node \\
+\addlinespace
+node & a textual ``thought'', self-graded by the LLM &
+ a certified \GAR{} (evidence + cap), or an honest UNKNOWN ---
+ \textbf{data adjudicates, not self-assessment} \\
+\addlinespace
+edge & downstream \emph{reads} upstream text &
+ upstream $Y$ enters downstream $X$ as ground truth ---
+ cite, never re-derive \\
+\addlinespace
+join & the LLM blends passages &
+ strength discipline: reproducible as facts, associative as
+ associations --- \textbf{joins never amplify confidence} \\
+\addlinespace
+lifecycle & discarded after one query &
+ verified nodes accumulate in the rule store ---
+ \textbf{the DAG grows; re-verification shrinks} \\
+\bottomrule
+\end{tabular}
+
+\vspace{0.4em}
+\footnotesize\itshape
+ToT/GoT: what shape should reasoning take? \; Garland: why is each step trustworthy?
+\end{center}
+\end{frame}
+
+%===========================================
+% 8. Case study placeholder
+%===========================================
+\begin{frame}{Case Study}
+\begin{center}
+\begin{tikzpicture}
+\node[card, dashed, text width=10.5cm, minimum height=2.2cm, text=figGray]
+  {\textbf{TO ADD}\\[3pt]
+   end-to-end cases: one diagnostic, one descriptive, one predictive,
+   one prescriptive ---\\ from the question to the verified rule chain};
+\end{tikzpicture}
+\end{center}
+\end{frame}
+
+%===========================================
+% 9. Conclusion
+%===========================================
+\begin{frame}{Takeaway}
+\begin{center}
+\begin{tikzpicture}
+\node[good, text width=12.8cm, minimum height=1.5cm, font=\sffamily]
+  {Better to say \textbf{``insufficient evidence''} than to fluently fabricate.\\
+   Every conclusion Garland states carries the way it was verified.};
+\end{tikzpicture}
+
+\vspace{0.8em}
+\footnotesize
+trusted --- checkable against data \quad
+reproducible --- the trace replays \quad
+verifiable --- the cap is declared
+
+\vspace{0.8em}
+{\large\emph{From generating answers to verifying reasoning.}}
+
+\vspace{0.8em}
+{\scriptsize\color{figGray}
+ demo: Garland Q\&A (chat | reasoning chain | motif | verification)
+ \;·\; white paper \& proposal available}
+\end{center}
+\end{frame}
+
+\end{document}

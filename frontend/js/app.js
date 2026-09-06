@@ -69,9 +69,16 @@
 
   /** 封顶等级（confidence cap）：与 src/graphrag/agq/report.py _confidence_level 同一映射。 */
   function capLevelOf(cand) {
+    // 单见证叙述来源（chunk 回退 / 机制判定 / 推断桥）封顶 associative——文本判定
+    const comp = (cand && cand.evidence && cand.evidence.computed) || {};
+    if (comp.discovery === "chunk_fallback" ||
+        comp.kind === "narrative_mechanism" || comp.kind === "narrative_bridge" ||
+        comp.kind === "narrative_lookup") {
+      return "associative";
+    }
     const op = cand?.operator;
     if (op === "contribute" || op === "prescribe" || op === "forecast") return "contributory";
-    if (op === "aggregate" || op === "compare") return "reproducible";
+    if (op === "aggregate" || op === "compare" || op === "fact_lookup") return "reproducible";
     return "associative";
   }
 
@@ -91,9 +98,16 @@
     const gold = record.gold_answer
       ? `<div class="msg-meta"><span class="elapsed">${I18n.t("gold")}: ${escapeHtml(record.gold_answer)}</span></div>`
       : "";
+    // 后端结构契约：有 answer_summary 时总结高亮、逐子目标正文折叠；
+    // 老记录（无契约字段）回退到整段 answer_text。统一走 Md.render（先转义再渲染，安全）
+    const body = record.answer_body || record.answer_text || "(no answer)";
+    const answerHtml = record.answer_summary
+      ? `<div class="answer-summary">${Md.render(record.answer_summary)}</div>
+         <details class="answer-details"><summary>${I18n.t("answer_details")}</summary><div class="answer-text">${Md.render(body)}</div></details>`
+      : `<div class="answer-text">${Md.render(body)}</div>`;
     const div = addMessage(
       "assistant",
-      `<p class="answer-text">${escapeHtml(record.answer_text || "(no answer)")}</p>
+      `${answerHtml}
        <div class="msg-meta">
          <span class="cap-label">${I18n.t("cap_label")}</span>${capBadge(conf)}
          ${chips}
@@ -110,11 +124,27 @@
   function renderIntent(int) {
     if (!int) return;
     $("#intent-card").classList.remove("hidden");
-    $("#intent-type").textContent = int.analysis_type || "?";
+    $("#intent-type").textContent = int.analysis_type || int.primary_type || "?";
+    // 复合意图提示（如 compound(diagnostic + factual)）
+    const hint = $("#intent-hint");
+    if (int.intent_hint) {
+      hint.textContent = int.intent_hint;
+      hint.classList.remove("hidden");
+    } else {
+      hint.classList.add("hidden");
+    }
     $("#intent-target").textContent = int.target || "—";
     $("#intent-objects").textContent = (int.objects || []).join(", ") || "—";
     $("#intent-tickers").textContent = (int.tickers || []).join(", ") || "—";
-    $("#intent-time").textContent = int.time_window || "—";
+    $("#intent-time").textContent = Array.isArray(int.time_window) ? int.time_window.join(" – ") : (int.time_window || "—");
+    // 规范化形式 q̂（canonical）：折叠展示，展开看 LLM 改写后的完整形式
+    const canon = $("#intent-canonical");
+    if (int.canonical) {
+      canon.classList.remove("hidden");
+      $("#intent-canonical-text").textContent = int.canonical;
+    } else {
+      canon.classList.add("hidden");
+    }
     // 新 Int 字段：Y（待解释现象）与 x_hints（题干给定的驱动因素）
     $("#intent-y-row").classList.toggle("hidden", !int.y);
     $("#intent-y").textContent = int.y || "";
@@ -259,6 +289,47 @@
 
 
   /**
+   * 目标判定条（对应日志 === GOALS (execution verdicts) === 一节）。
+   * 从 trace.goals 派生（report.goals 未必存在，预计算记录无 report）：
+   *   anchor/binding → ○；有 supported 候选 → ✓；否则 → ✗ + 首个失败原因。
+   */
+  function renderGoalVerdicts(trace) {
+    const box = $("#goal-verdicts");
+    const goals = Array.isArray(trace.goals) ? trace.goals : [];
+    if (!goals.length) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+    const rows = goals.map((g) => {
+      const cands = [
+        ...(g.candidates || []),
+        ...(g.rounds || []).flatMap((r) => r.candidates || []),
+      ];
+      const isBinding = g.kind === "anchor" || (g.note || "").includes("binding only");
+      const nSup = cands.filter((c) => c.status === "supported").length;
+      const state = isBinding ? "binding" : (nSup > 0 ? "supported" : "unknown");
+      const icon = state === "supported" ? "✓" : state === "binding" ? "○" : "✗";
+      let reason = "";
+      if (state === "unknown") {
+        reason = (cands.find((c) => c.evidence?.unknown_reason)?.evidence?.unknown_reason) || "";
+      } else if (state === "binding") {
+        reason = I18n.t("gv_binding");
+      }
+      const stat = cands.length ? ` <span class="panel-meta">${nSup}/${cands.length}</span>` : "";
+      return `<div class="gv-row" title="${escapeHtml(g.goal || "")}">
+        <span class="gv-icon gv-${state}">${icon}</span>
+        <span class="gv-gid">${escapeHtml(g.gid || "?")}</span>
+        <span class="pill type-pill gv-kind">${escapeHtml(g.kind || "")}</span>
+        <span class="gv-goal">${escapeHtml(g.goal || "")}${stat}</span>
+        ${reason ? `<span class="gv-reason" style="color:${state === "binding" ? "#6d28d9" : ""}">${escapeHtml(reason)}</span>` : ""}
+      </div>`;
+    }).join("");
+    box.innerHTML = `<div class="cap-label">${I18n.t("goal_verdicts")}</div>${rows}`;
+    box.classList.remove("hidden");
+  }
+
+  /**
    * Normalize trace shape → rounds list for ReasoningChain.render.
    * Old traces: flat trace.rounds. New traces: trace.goals[], each with
    * goal-level candidates (metric primitives) and induction rounds.
@@ -275,6 +346,9 @@
     const rounds = [];
     (trace.goals || []).forEach((g, gi) => {
       const subq = goalSubq[g.goal] ?? null;
+      // 打上 gid/goal 标签：规则卡据此与 report.rules（goal_id + premise）匹配拓扑
+      (g.candidates || []).forEach((c) => { c._gid = g.gid; c._goal = g.goal; });
+      (g.rounds || []).forEach((r) => (r.candidates || []).forEach((c) => { c._gid = g.gid; c._goal = g.goal; }));
       if ((g.candidates || []).length) {
         rounds.push({ round: rounds.length + 1, group: gi, subq, goal: g.goal, candidates: g.candidates });
       }
@@ -390,9 +464,11 @@
     renderIntent(trace.int);
     renderPlan(trace.plan);
     renderRet(trace);
+    renderGoalVerdicts(trace);
     renderSyn(trace);
 
     const rounds = extractRounds(trace);
+    window.__chainNets = []; // 本记录的子图 network 集（debug/测试钩子）
     state.candidates = renderChainGroups(trace, rounds);
     const nSup = state.candidates.filter((c) => c.status === "supported").length;
     $("#chain-summary").textContent = I18n.t("chain_summary", rounds.length, state.candidates.length, nSup);
@@ -404,16 +480,6 @@
   }
 
   /* ---------------- candidate detail ---------------- */
-
-  function fmt(v) {
-    return typeof v === "number" ? v.toFixed(3) : "—";
-  }
-
-  function setBar(id, v) {
-    const pct = typeof v === "number" ? Math.max(0, Math.min(1, v)) * 100 : 0;
-    $(id).style.width = pct + "%";
-    $(id + "-v").textContent = fmt(v);
-  }
 
   /** Render the motif topology Q as an SVG pattern graph:
    *  (x: source constant) —[relationship]→ (y: variable/type). */
@@ -673,12 +739,141 @@
         <path d="M 0 0 L 10 5 L 0 10 z" fill="#5b21b6"/></marker></defs>${parts.join("")}</svg>`;
   }
 
+  /** compute 规则的规则级拓扑：从 x_predicates 画变量约束模式
+   *  （每变量一个节点，caption 为该变量的属性约束合取；eq_var 为跨变量连边）。
+   *  具体数值是验证产物 h(x̄)，不属于规则，不进拓扑。 */
+  function computeTopology(cand) {
+    const preds = Array.isArray(cand.x_predicates) ? cand.x_predicates : [];
+    if (!preds.length) return null;
+    const vars = [];
+    const consOf = {};
+    const links = [];
+    preds.forEach((p) => {
+      const v = p.var || "?";
+      if (p.kind === "eq_var" || p.other_var || p.var2) {
+        links.push({ src: v, dst: p.other_var || p.var2,
+                     relationship: `${p.attr} = ${p.other_attr || p.attr2 || p.attr}`, hypothesis: false });
+        if (!vars.includes(p.other_var || p.var2)) vars.push(p.other_var || p.var2);
+        return;
+      }
+      if (!vars.includes(v)) vars.push(v);
+      const op = p.kind === "sim_const" ? "≈" : "=";
+      const val = typeof p.const === "string" ? `'${p.const}'` : String(p.const);
+      (consOf[v] = consOf[v] || []).push(`${p.attr} ${op} ${val}`);
+    });
+    return {
+      nodes: vars.map((v) => ({ id: v, kind: "var", topic: (consOf[v] || ["free"]).join(" ∧ ") })),
+      edges: links,
+    };
+  }
+
+  /** 后端报告层规则（report.rules[i]）与候选匹配。
+   *  匹配键：goal_id（候选在 extractRounds 里打的 _gid）+ premise；退化为仅 premise。
+   *  返回整条规则（含 form: rule/evaluation、topology edgelist 等），未命中返回 null。 */
+  function findReportRule(cand) {
+    const rules = state.record?.report?.rules;
+    if (!Array.isArray(rules)) return null;
+    return rules.find((r) => r.goal_id && r.goal_id === cand._gid && r.premise === cand.premise)
+      || rules.find((r) => r.premise === cand.premise && r.goal === cand._goal)
+      || null;
+  }
+
+  /** 多变量 ψ（如 B2 叙述桥）的拓扑合成：report topology 为 null 时，
+   *  用 variables + eq_var 连接谓词画"每变量一个节点 + 跨变量等值连边"。
+   *  节点 caption 取该变量的 chunk_text ≈ 话题约束。 */
+  function synthesizeTopology(cand) {
+    const vars = Array.isArray(cand.variables) ? cand.variables : [];
+    const preds = Array.isArray(cand.x_predicates) ? cand.x_predicates : [];
+    const links = preds.filter((p) => p.kind === "eq_var" || p.other_var || p.var2);
+    if (vars.length < 2 || !links.length) return null;
+    const topicOf = (v) => {
+      const p = preds.find((x) => x.var === v && x.kind === "sim_const" && x.attr === "chunk_text")
+        || preds.find((x) => x.var === v && x.kind === "sim_const");
+      return p ? String(p.const).slice(0, 42) : "chunk";
+    };
+    return {
+      nodes: vars.map((v) => ({ id: v, kind: "var", topic: topicOf(v) })),
+      edges: links.map((p) => ({
+        src: p.var, dst: p.other_var || p.var2,
+        relationship: `${p.attr} = ${p.other_attr || p.attr2 || p.attr}`,
+        hypothesis: false,
+      })),
+    };
+  }
+
+  /** edgelist 拓扑渲染（廿四 report._topology 契约）：
+   *  kind:const 实心绑定实体；kind:var 空心自由变量（topic/type 为语义约束标签）；
+   *  hypothesis:true 的边画虚线——待检验的结论关系，不是已知边；
+   *  边上的 chunk_topic 是 chunk 文本约束，并入 tooltip。 */
+  function topologySvg(topo) {
+    const nodeById = Object.fromEntries((topo.nodes || []).map((n) => [n.id, n]));
+    // 节点顺序：按边出现顺序铺开（源点在前），无边的孤立节点（source 绑定载体）排在末尾
+    const order = [];
+    (topo.edges || []).forEach((e) => {
+      if (!order.includes(e.src)) order.push(e.src);
+      if (!order.includes(e.dst)) order.push(e.dst);
+    });
+    (topo.nodes || []).forEach((n) => { if (!order.includes(n.id)) order.push(n.id); });
+    if (!order.length) return `<div class="motif-narrative">${I18n.t("motif_narrative")}</div>`;
+
+    const W = 380, cy = 46, h = 30, H = 108;
+    const step = (W - 24) / order.length;
+    const posOf = {};
+    const parts = [];
+    order.forEach((id, i) => {
+      const n = nodeById[id] || { id, kind: "var" };
+      const isConst = n.kind === "const";
+      const caption = isConst ? "constant" : [n.topic, n.type].filter(Boolean).join(" · ");
+      const w = Math.min(Math.max(56, Math.max(String(id).length, caption.length * 0.9) * 6.2 + 16), step - 10);
+      const x = 12 + step * (i + 0.5);
+      posOf[id] = { x, w };
+      const maxChars = Math.max(6, Math.floor((w - 14) / 6.2));
+      const text = String(id).length > maxChars ? String(id).slice(0, maxChars - 1) + "…" : String(id);
+      const capText = caption.length > maxChars + 6 ? caption.slice(0, maxChars + 5) + "…" : caption;
+      parts.push(`
+      <g><title>${escapeHtml(isConst ? id : [id, caption].filter(Boolean).join(" — "))}</title>
+      <rect x="${x - w / 2}" y="${cy - h / 2}" width="${w}" height="${h}" rx="8"
+            fill="${isConst ? "#eef2ff" : "#ffffff"}" stroke="${isConst ? "#6366f1" : "#7c3aed"}"
+            stroke-width="1.6" ${isConst ? "" : 'stroke-dasharray="5 4"'}/>
+      <text x="${x}" y="${cy + 4}" text-anchor="middle" class="motif-node-label">${escapeHtml(text)}</text>
+      <text x="${x}" y="${cy + h / 2 + 13}" text-anchor="middle" class="motif-caption">${escapeHtml(capText)}</text></g>`);
+    });
+    (topo.edges || []).forEach((e) => {
+      const a = posOf[e.src], b = posOf[e.dst];
+      if (!a || !b) return;
+      const hyp = !!e.hypothesis;
+      const color = hyp ? "#d97706" : "#5b21b6";
+      const e1 = a.x + a.w / 2, e2 = b.x - b.w / 2;
+      const rel = String(e.relationship || "?");
+      const tip = rel + (e.chunk_topic ? ` · chunk ≈ '${e.chunk_topic}'` : "") + (hyp ? " (hypothesis)" : "");
+      const relShort = rel.length > 12 ? rel.slice(0, 11) + "…" : rel;
+      parts.push(`
+      <line x1="${e1}" y1="${cy}" x2="${e2 - 2}" y2="${cy}" stroke="${color}" stroke-width="1.6"
+            ${hyp ? 'stroke-dasharray="6 4"' : ""} marker-end="url(#${hyp ? "motif-arrow-hyp" : "motif-arrow"}")"/>
+      <text x="${(e1 + e2) / 2}" y="${cy - 10}" text-anchor="middle" class="motif-edge-label"${hyp ? ' fill="#b45309"' : ""}><title>${escapeHtml(tip)}</title>${escapeHtml(relShort)}</text>`);
+    });
+    const legend = (topo.edges || []).length
+      ? `<text x="12" y="${H - 6}" class="motif-caption">— ${escapeHtml(I18n.t("topo_known"))}   ┅ ${escapeHtml(I18n.t("topo_hyp"))}</text>`
+      : "";
+    return `<svg viewBox="0 0 ${W} ${H}" class="motif-svg" role="img">
+      <defs>
+        <marker id="motif-arrow" viewBox="0 0 10 10" refX="9" refY="5"
+                markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 0 L 10 5 L 0 10 z" fill="#5b21b6"/></marker>
+        <marker id="motif-arrow-hyp" viewBox="0 0 10 10" refX="9" refY="5"
+                markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 0 L 10 5 L 0 10 z" fill="#d97706"/></marker>
+      </defs>${parts.join("")}${legend}</svg>`;
+  }
+
   /** x_predicates 结构化谓词渲染：eq_const → var.attr = 'const'，sim_const → ≈，
-   *  eq_var（跨变量链接）→ var.attr = var2.attr2。 */
+   *  eq_var（跨变量链接）→ var.attr = other_var.other_attr（旧形状 var2/attr2 兼容）。 */
   function predChip(p) {
     if (typeof p === "string") return `<code class="lit">${escapeHtml(p)}</code>`;
-    if (p.var2) {
-      return `<code class="lit lit-link">${escapeHtml(p.var ?? "?")}.${escapeHtml(p.attr ?? "?")} = ${escapeHtml(p.var2)}.${escapeHtml(p.attr2 ?? p.attr ?? "?")}</code>`;
+    const other = p.other_var || p.var2;
+    if (p.kind === "eq_var" || other) {
+      const oattr = p.other_attr || p.attr2 || p.attr || "?";
+      return `<code class="lit lit-link">${escapeHtml(p.var ?? "?")}.${escapeHtml(p.attr ?? "?")} = ${escapeHtml(other ?? "?")}.${escapeHtml(oattr)}</code>`;
     }
     const op = p.kind === "sim_const" ? "≈" : "=";
     const val = typeof p.const === "string" ? `'${p.const}'` : String(p.const);
@@ -689,8 +884,8 @@
    *  比较类规则的 X 是两个分量绑定的合取，分组才读得出 X₁/X₂ 结构。 */
   function groupedPredHtml(preds) {
     const and = `<span class="lit-and">∧</span>`;
-    const links = preds.filter((p) => p.var2);
-    const locals = preds.filter((p) => !p.var2);
+    const links = preds.filter((p) => p.kind === "eq_var" || p.other_var || p.var2);
+    const locals = preds.filter((p) => !(p.kind === "eq_var" || p.other_var || p.var2));
     const vars = [...new Set(locals.map((p) => p.var ?? "?"))];
     const sub = (i) => ["₁", "₂", "₃", "₄"][i] || `_${i + 1}`;
     if (vars.length <= 1) {
@@ -728,7 +923,7 @@
       setGloss(glossSel, nl);
     } else if (fol) {
       slot.innerHTML = `<code class="lit">${escapeHtml(fol)}</code>`;
-      setGloss(glossSel, nl);
+      setGloss(glossSel, nl && nl !== fol ? nl : null); // fol 退化为 NL 原文时不再重复显示
     } else {
       slot.textContent = nl || "—";
       setGloss(glossSel, null);
@@ -760,29 +955,47 @@
     const kind = ruleKind(cand);
     const comp = ev.computed || {};
     const validity = cand.validity || {};
+    const rep = findReportRule(cand);
     $("#gar-x-gloss").classList.add("hidden");
     $("#gar-y-gloss").classList.add("hidden");
     if (kind === "gar") {
       const gp = cand.graph_pattern || {};
-      // 拓扑槽位：多边 motif（edges[]）渲染为节点链，单边走原渲染器
+      // 拓扑槽位：report edgelist 拓扑（含 hypothesis 虚线边）→ 多变量 ψ 合成拓扑
+      // （B2 桥：两节点+连接边）→ 无 report 时回落 graph_pattern → 叙述级兜底
+      const syn = synthesizeTopology(cand);
       $("#motif-view").innerHTML =
-        Array.isArray(gp.edges) && gp.edges.length ? motifEdgesSvg(gp.edges) : motifSvg(gp);
+        rep?.topology ? topologySvg(rep.topology)
+        : syn ? topologySvg(syn)
+        : !rep && Array.isArray(gp.edges) && gp.edges.length ? motifEdgesSvg(gp.edges)
+        : !rep && gp.source ? motifSvg(gp)
+        : `<div class="motif-narrative">${I18n.t("motif_narrative")}</div>`;
       // notation 优先用后端生成的 ψ 形式（含 Q 变量与语义注释）
       $("#gar-notation").textContent = cand.gar || `φ: Q[x, y](X → Y)`;
       // 依赖槽位：x_predicates/y_predicate（结构化谓词）→ premise_fol/target_fol → NL 释义
       const yp = cand.y_predicate && !Array.isArray(cand.y_predicate) ? [cand.y_predicate] : cand.y_predicate;
+      // ψ 求值形态：后端 form='evaluation' 为权威标记；无 report 时退化为"无 p₀"推断
+      const isPsi = rep?.form ? rep.form === "evaluation" : (!yp && !cand.target_fol);
       fillFolSlot("#gar-x", "#gar-x-gloss", {
         predicates: cand.x_predicates, literals: cand.premise_literals,
         fol: cand.premise_fol, nl: cand.premise,
       });
-      fillFolSlot("#gar-y", "#gar-y-gloss", {
-        predicates: yp, literals: cand.target_literals,
-        fol: cand.target_fol, nl: cand.target,
-      });
+      if (isPsi) {
+        const v = typeof comp.value === "number" ? fmtNum(comp.value) : null;
+        $("#gar-y").textContent = v ? `answer = h(x̄) = ${v}` : I18n.t("psi_y");
+        setGloss("#gar-y-gloss", null);
+      } else {
+        fillFolSlot("#gar-y", "#gar-y-gloss", {
+          predicates: yp, literals: cand.target_literals,
+          fol: cand.target_fol, nl: cand.target,
+        });
+      }
       $("#gar-threshold").textContent =
         typeof validity.min_confidence === "number" ? I18n.t("gar_holds", validity.min_confidence) : "";
     } else if (kind === "compute") {
-      $("#motif-view").innerHTML = computeSvg(comp);
+      // 拓扑槽位必须是规则级对象：优先画 x_predicates 的变量约束模式；
+      // 具体数值（满足 X 的赋值 h(x̄)）是验证产物，留在 Y 槽位与证据区
+      const ruleTopo = computeTopology(cand);
+      $("#motif-view").innerHTML = ruleTopo ? topologySvg(ruleTopo) : computeSvg(comp);
       $("#gar-notation").textContent = cand.gar || `φ: eval(X) = Y`;
       // X = 分量绑定的合取（X₁: 2023 查表 ∧ X₂: 2024 查表），不复述问题
       fillFolSlot("#gar-x", "#gar-x-gloss", {
@@ -790,7 +1003,10 @@
         fol: cand.premise_fol, nl: cand.premise, grouped: true,
       });
       $("#gar-y").textContent = computeArithmetic(comp);
-      $("#gar-threshold").textContent = I18n.t("compute_holds");
+      // narrative_lookup 是单见证叙述来源（封顶 associative），不能写成"精确重算"
+      $("#gar-threshold").textContent = comp.kind === "narrative_lookup"
+        ? I18n.t("compute_holds_narrative")
+        : I18n.t("compute_holds");
     } else if (kind === "forecast") {
       $("#motif-view").innerHTML = forecastSvg(comp);
       $("#gar-notation").textContent = `φ: f(history) → Y`;
@@ -810,13 +1026,8 @@
       $("#gar-threshold").textContent = I18n.t("prescribe_holds", validity.min_support ?? 3);
     }
 
-    $("#cd-operator").textContent = `op: ${cand.operator || "?"} · ${kind}`;
-    // 指标条按可用性逐行显示（compute/forecast 多数没有 support/confidence/coverage）
-    setBar("#m-support", ev.support);
-    setBar("#m-confidence", ev.confidence);
-    setBar("#m-coverage", ev.coverage);
-    [["#m-support", ev.support], ["#m-confidence", ev.confidence], ["#m-coverage", ev.coverage]]
-      .forEach(([id, v]) => $(id).closest(".metric").classList.toggle("hidden", typeof v !== "number"));
+    // op 标签：后端 form（rule/evaluation）为权威形态标记，无 report 时显示前端推断的 kind
+    $("#cd-operator").textContent = `op: ${cand.operator || "?"} · ${rep?.form || kind}`;
     const unk = $("#cd-unknown");
     if (ev.unknown_reason) {
       unk.textContent = `${I18n.t("unverifiable")}: ${ev.unknown_reason}`;
@@ -844,6 +1055,52 @@
       status: "supported",
       label: I18n.t("all_supported_label", supported.length),
     };
+  }
+
+  /** 证据高亮词：computed 数值按各种量级写法（表里的数字通常是 millions）+
+   *  年份 + 指标关键词。长词优先，避免短词嵌套进已标注区域。 */
+  function evidenceNeedles(cands) {
+    const needles = new Set();
+    const addNum = (v) => {
+      if (typeof v !== "number") return;
+      [v, v / 1e3, v / 1e6, v / 1e9].forEach((x) => {
+        if (Number.isInteger(x) && Math.abs(x) >= 100) {
+          needles.add(Math.abs(x).toLocaleString("en-US"));
+        }
+      });
+    };
+    (cands || []).forEach((c) => {
+      const comp = c?.evidence?.computed || {};
+      addNum(comp.value); addNum(comp.value_a); addNum(comp.value_b);
+      [comp.year, comp.year_a, comp.year_b]
+        .filter((y) => y != null)
+        .forEach((y) => needles.add(String(y)));
+      if (comp.keywords) needles.add(String(comp.keywords));
+    });
+    return [...needles].sort((a, b) => b.length - a.length);
+  }
+
+  /** 用哨兵包裹命中词（Md.render 转义后哨兵仍存活，之后再换成 <mark>）。 */
+  function markNeedles(text, needles) {
+    let out = String(text ?? "");
+    for (const n of needles || []) {
+      if (!n) continue;
+      const re = new RegExp(n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+      out = out.replace(re, (m) => `\u0001${m}\u0002`);
+    }
+    return out;
+  }
+
+  /** 哨兵 → <mark>；嵌套/落单的哨兵丢弃（状态机）。 */
+  function unmark(html) {
+    let open = false, out = "";
+    for (const ch of String(html)) {
+      if (ch === "\u0001") { if (!open) { out += '<mark class="ev-hl">'; open = true; } }
+      else if (ch === "\u0002") { if (open) { out += "</mark>"; open = false; } }
+      else out += ch;
+    }
+    if (open) out += "</mark>";
+    return out;
   }
 
   /** V 槽位（验证神谕的证据）：按规则类型分派——
@@ -888,9 +1145,25 @@
     const { instances, status, label } = currentInstances();
     // 非图证据（compute 的出处句、forecast 无 windows 时的兜底等）→ 引文列表
     if (instances.length && instances.every((i) => !i._src && !i._dst)) {
-      showEvidenceList(`<div class="quote-list">${instances.map((i) =>
-        `<blockquote class="ev-quote">${escapeHtml(i.sentence || i.chunk_text || JSON.stringify(i))}</blockquote>`).join("")}</div>`);
-      $("#graph-stats").textContent = I18n.t("prov_stats", label, instances.length);
+      // 高亮词：从当前候选的 computed 派生（数值的各种量级写法 + 年份 + 指标关键词），
+      // 让 year=2023 / year=2024 两条规则在同一张来源表上各自定位到自己的行/列
+      const needles = evidenceNeedles(
+        sel ? [sel] : state.candidates.filter((c) => c.status === "supported"));
+      // 同一来源 chunk 可能被重复引用（两年读自同一张表）——按文本去重
+      const seen = new Set();
+      const uniq = instances.filter((i) => {
+        const key = (i.sentence || i.chunk_text || "").replace(/\s+/g, " ").trim();
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      showEvidenceList(`<div class="quote-list">${uniq.map((i) => {
+        const cite = [i.source_file || i.source, i.page_id].filter(Boolean).join("#");
+        const text = i.sentence || i.chunk_text || JSON.stringify(i);
+        return `<blockquote class="ev-quote">${unmark(Md.render(markNeedles(text, needles)))}</blockquote>`
+          + (cite ? `<div class="ev-cite">${escapeHtml(cite)}</div>` : "");
+      }).join("")}</div>`);
+      $("#graph-stats").textContent = I18n.t("prov_stats", label, uniq.length);
       return;
     }
 
@@ -926,7 +1199,7 @@
       `<span class="tag ${inst._target_match ? "flag-match" : "flag-nomatch"}">${I18n.t("target_flag")} ${inst._target_match ? "✓" : "✗"}</span>`,
       ...(inst._premise_hits || []).map((h) => `<span class="tag">${I18n.t("hit")}: ${escapeHtml(h)}</span>`),
     ].join("");
-    $("#ed-chunk").textContent = inst.chunk_text || "(no chunk text)";
+    $("#ed-chunk").innerHTML = Md.render(inst.chunk_text || "(no chunk text)");
     const cite = [
       ["source", inst.source_file],
       ["page", inst.page_id],
@@ -963,18 +1236,9 @@
     }
   }
 
+  /** 示例问题不再加载预计算 trace——选中后走 /api/query 现场跑管线。 */
   async function openSample(id, questionLabel) {
-    logUser(questionLabel);
-    const typing = addMessage("assistant", `<span class="typing">${I18n.t("typing_load")}</span>`);
-    try {
-      const record = await api.getRecord(id);
-      typing.remove();
-      logAnswer(record);
-      showRecord(record);
-    } catch (e) {
-      typing.remove();
-      logError(() => I18n.t("err_load", id, e.message));
-    }
+    ask(questionLabel);
   }
 
   async function ask(question) {
